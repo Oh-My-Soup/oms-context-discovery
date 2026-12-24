@@ -7,6 +7,7 @@ use oms_context_discovery::{
     ContextSourceKind, DiscoveryContext, DiscoveryContextOptions, discover_project_context,
     expand_at_imports,
 };
+use oms_platform_user::canonicalize;
 use tempfile::TempDir;
 
 fn write_file(path: &std::path::Path, content: &str) {
@@ -14,6 +15,17 @@ fn write_file(path: &std::path::Path, content: &str) {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
     fs::write(path, content).expect("write fixture file");
+}
+
+fn isolated_options(sandbox: &TempDir) -> DiscoveryContextOptions {
+    let home = sandbox.path().join("isolated-home");
+    let agent_dir = home.join(".oms").join("agent");
+    DiscoveryContextOptions {
+        home_dir: Some(home),
+        agent_dir: Some(agent_dir),
+        extra_ceilings: vec![sandbox.path().to_path_buf()],
+        ..DiscoveryContextOptions::default()
+    }
 }
 
 #[test]
@@ -38,7 +50,8 @@ fn walk_up_stops_strictly_at_git_directory_root() {
     let ctx = DiscoveryContext::with_options(
         &nested,
         DiscoveryContextOptions {
-            home_dir: Some(home),
+            home_dir: Some(home.clone()),
+            agent_dir: Some(home.join(".oms").join("agent")),
             extra_ceilings: vec![sandbox.path().to_path_buf()],
             ..DiscoveryContextOptions::default()
         },
@@ -47,7 +60,7 @@ fn walk_up_stops_strictly_at_git_directory_root() {
 
     assert_eq!(
         ctx.repo_root.as_deref(),
-        Some(repo.canonicalize().expect("canon").as_path())
+        Some(canonicalize(&repo).expect("canon").as_path())
     );
 
     let discovered = discover_project_context(&ctx, &ContextDiscoveryConfig::default())
@@ -83,14 +96,8 @@ fn walk_up_stops_strictly_at_git_worktree_file_and_jj_root() {
     write_file(&wt_repo.join(".git"), "gitdir: /some/real/git/dir\n");
     write_file(&wt_repo.join("AGENTS.md"), "WORKTREE_ROOT_CONTEXT");
 
-    let wt_ctx = DiscoveryContext::with_options(
-        &wt_sub,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("worktree ctx");
+    let wt_ctx =
+        DiscoveryContext::with_options(&wt_sub, isolated_options(&sandbox)).expect("worktree ctx");
     let wt_found =
         discover_project_context(&wt_ctx, &ContextDiscoveryConfig::default()).expect("discover");
     assert_eq!(wt_found.files.len(), 1);
@@ -105,14 +112,8 @@ fn walk_up_stops_strictly_at_git_worktree_file_and_jj_root() {
     write_file(&jj_parent.join("AGENTS.md"), "ABOVE_JJ_FORBIDDEN");
     write_file(&jj_repo.join("AGENTS.md"), "JJ_ROOT_CONTEXT");
 
-    let jj_ctx = DiscoveryContext::with_options(
-        &jj_sub,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("jj ctx");
+    let jj_ctx =
+        DiscoveryContext::with_options(&jj_sub, isolated_options(&sandbox)).expect("jj ctx");
     let jj_found =
         discover_project_context(&jj_ctx, &ContextDiscoveryConfig::default()).expect("discover");
     assert_eq!(jj_found.files.len(), 1);
@@ -196,14 +197,7 @@ fn discovers_builtin_config_dirs_additive_extra_files_and_nested_agents_md() {
         "Ignored subpackage instructions",
     );
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("repo ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("repo ctx");
 
     let config = ContextDiscoveryConfig {
         extra_files: vec!["AGENTS.local.md".to_owned()],
@@ -258,14 +252,7 @@ fn deduplicates_ancestor_file_when_closer_file_contains_its_paragraph_blocks() {
         "Local header.\n\nShared paragraph one.\n\nShared paragraph two.\n\nLocal footer.",
     );
 
-    let ctx = DiscoveryContext::with_options(
-        &sub,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("sub ctx");
+    let ctx = DiscoveryContext::with_options(&sub, isolated_options(&sandbox)).expect("sub ctx");
 
     let discovered =
         discover_project_context(&ctx, &ContextDiscoveryConfig::default()).expect("discover");
@@ -445,14 +432,7 @@ fn context_discovery_and_at_import_block_symlinks_escaping_workspace() {
     symlink(&outside, repo.join("link.md")).expect("symlink link.md");
     write_file(&repo.join("CLAUDE.md"), "Check @link.md safely.");
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("repo ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("repo ctx");
 
     let discovered =
         discover_project_context(&ctx, &ContextDiscoveryConfig::default()).expect("discover");
@@ -533,14 +513,7 @@ fn at_import_enforces_expansion_count_cap_and_extra_files_dedupe_against_builtin
     )));
 
     // Specifying `AGENTS.md` in `extra_files` does not duplicate the already-loaded canonical path.
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
     let discovered = discover_project_context(
         &ctx,
         &ContextDiscoveryConfig {
@@ -550,4 +523,43 @@ fn at_import_enforces_expansion_count_cap_and_extra_files_dedupe_against_builtin
     )
     .expect("discover");
     assert_eq!(discovered.files.len(), 1);
+}
+
+#[test]
+fn exclude_agents_md_filters_before_containment_deduplication() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    let sub = repo.join("sub");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    fs::create_dir_all(&sub).expect("create sub");
+
+    write_file(&repo.join("CLAUDE.md"), "Shared ancestor Claude guidance.");
+    write_file(
+        &sub.join("AGENTS.md"),
+        "Local agents intro.\n\nShared ancestor Claude guidance.\n\nLocal agents footer.",
+    );
+
+    let ctx = DiscoveryContext::with_options(&sub, isolated_options(&sandbox)).expect("ctx");
+
+    // With AGENTS.md enabled, closer AGENTS.md contains ancestor CLAUDE.md and deduplicates it.
+    let with_agents =
+        discover_project_context(&ctx, &ContextDiscoveryConfig::default()).expect("discover");
+    assert_eq!(with_agents.files.len(), 1);
+    assert!(with_agents.files[0].content.contains("Local agents intro."));
+
+    // With exclude_agents_md enabled (subagents), AGENTS.md is filtered BEFORE deduplication so
+    // ancestor CLAUDE.md is preserved instead of being dropped.
+    let subagent = discover_project_context(
+        &ctx,
+        &ContextDiscoveryConfig {
+            exclude_agents_md: true,
+            ..ContextDiscoveryConfig::default()
+        },
+    )
+    .expect("discover subagent");
+    assert_eq!(subagent.files.len(), 1);
+    assert_eq!(
+        subagent.files[0].content.trim(),
+        "Shared ancestor Claude guidance."
+    );
 }

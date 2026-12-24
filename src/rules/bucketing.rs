@@ -7,8 +7,7 @@ use std::{
 };
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{SafeDir, WorkspaceBoundary, glob_match};
-use oms_platform_user::canonicalize;
+use oms_platform_fs_safe::{SafeDir, WorkspaceBoundary, glob_match, slash_text};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +18,7 @@ use crate::{
 };
 
 /// Options controlling [`bucket_rules`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BucketRulesOptions {
     /// Rule names to drop completely before any bucket assignment.
     pub disabled_rules: Vec<String>,
@@ -30,6 +29,12 @@ pub struct BucketRulesOptions {
     /// Prompt/context file texts (such as loaded `AGENTS.md` files) used to deduplicate
     /// `<generic-rules>` always-apply entries.
     pub dedupe_against_sources: Vec<String>,
+}
+
+impl Default for BucketRulesOptions {
+    fn default() -> Self {
+        Self::enabled_defaults()
+    }
 }
 
 impl BucketRulesOptions {
@@ -254,32 +259,31 @@ fn verify_rule_file_confined(
     source_path: &Path,
     root_dir: &Path,
 ) -> Result<(), ContextDiscoveryError> {
-    let canonical_root = canonicalize(root_dir).map_err(|source| {
-        ContextDiscoveryError::PathConfinementViolation {
-            target: uri.to_owned(),
-            reason: format!("rule root directory cannot be resolved: {source}"),
-        }
-    })?;
-    let boundary = WorkspaceBoundary::new(&canonical_root)?;
+    // Construct `WorkspaceBoundary` from `root_dir` directly (without pre-canonicalizing) so
+    // non-canonical OS prefixes (e.g. macOS `/var` vs `/private/var` or Windows 8.3 short paths)
+    // match both lexical and canonical forms while rejecting symlinks escaping `root_dir`.
+    let boundary = WorkspaceBoundary::new(root_dir)?;
     let contained = boundary.resolve(source_path).map_err(|error| {
         ContextDiscoveryError::PathConfinementViolation {
             target: uri.to_owned(),
             reason: error.to_string(),
         }
     })?;
-    let rel_str = contained.relative.to_str().ok_or_else(|| {
+    let rel_str = slash_text(&contained.relative).ok_or_else(|| {
         ContextDiscoveryError::PathConfinementViolation {
             target: uri.to_owned(),
             reason: "rule path is not valid UTF-8".to_owned(),
         }
     })?;
-    let safe_root = SafeDir::open(&canonical_root).map_err(|error| {
+    // Open `root_dir` directly without pre-canonicalizing, then open the target strictly as a
+    // regular file (`open_file_readonly` rejects symlinks, directories, and FIFOs without blocking).
+    let safe_root = SafeDir::open(root_dir).map_err(|error| {
         ContextDiscoveryError::PathConfinementViolation {
             target: uri.to_owned(),
             reason: error.to_string(),
         }
     })?;
-    let _stat = safe_root.stat_entry(rel_str).map_err(|error| {
+    let _file = safe_root.open_file_readonly(&rel_str).map_err(|error| {
         ContextDiscoveryError::PathConfinementViolation {
             target: uri.to_owned(),
             reason: error.to_string(),

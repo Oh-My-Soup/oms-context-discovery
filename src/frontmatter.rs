@@ -4,13 +4,13 @@
 use std::collections::BTreeMap;
 
 /// Maximum frontmatter bytes parsed from a single document (`CS-37`).
-pub(crate) const MAX_FRONTMATTER_BYTES: usize = 32 * 1024;
+const MAX_FRONTMATTER_BYTES: usize = 32 * 1024;
 
 /// Maximum number of top-level keys accepted in a single frontmatter block (`CS-37`).
-pub(crate) const MAX_FRONTMATTER_KEYS: usize = 128;
+const MAX_FRONTMATTER_KEYS: usize = 128;
 
 /// Maximum number of items accepted in any frontmatter list (`CS-37`).
-pub(crate) const MAX_FRONTMATTER_LIST_ITEMS: usize = 256;
+const MAX_FRONTMATTER_LIST_ITEMS: usize = 256;
 
 /// Typed value parsed from YAML frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +116,7 @@ pub fn parse_frontmatter(content: &str) -> ParsedDocument {
 
 /// Convert kebab-case frontmatter key (e.g. `disable-model-invocation`) to camelCase
 /// (`disableModelInvocation`).
-pub(crate) fn kebab_to_camel(key: &str) -> String {
+fn kebab_to_camel(key: &str) -> String {
     if !key.contains('-') {
         return key.to_owned();
     }

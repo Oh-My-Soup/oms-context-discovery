@@ -5,14 +5,16 @@
 use std::path::{Path, PathBuf};
 
 use oms_contracts::ContentDigest;
+use oms_platform_fs_safe::WorkspaceBoundary;
+use oms_platform_user::canonicalize;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     context::{AtImportConfig, expand_at_imports},
     error::ContextDiscoveryError,
     fs_utils::{
-        DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel, SafeTextRead,
-        read_confined_file_in_dir,
+        DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel, SafeTextRead, join_fs_rel,
+        join_rel_path, read_confined_file_in_dir,
     },
 };
 
@@ -112,7 +114,7 @@ pub struct TitleSystemPrompt {
     pub content_digest: ContentDigest,
 }
 
-pub(crate) enum Block0Kind {
+pub(super) enum Block0Kind {
     Default,
     Literal(String),
     Template(String),
@@ -131,13 +133,13 @@ pub fn discover_system_prompt_override(
     let ancestors = ctx.project_ancestors();
     let workspace_root = ctx.workspace_root();
 
-    let project_dirs: Vec<PathBuf> = ancestors
+    let project_dirs: Vec<(PathBuf, &str)> = ancestors
         .iter()
         .flat_map(|ancestor| {
             [
-                ancestor.dir.join(".oms"),
-                ancestor.dir.join(".agents"),
-                ancestor.dir.join(".agent"),
+                (ancestor.dir.clone(), ".oms"),
+                (ancestor.dir.clone(), ".agents"),
+                (ancestor.dir.clone(), ".agent"),
             ]
         })
         .collect();
@@ -153,13 +155,13 @@ pub fn discover_system_prompt_override(
         return Ok(Some(found));
     }
 
-    let mut user_dirs = Vec::new();
+    let mut user_dirs: Vec<(PathBuf, &str)> = Vec::new();
     if let Some(ref agent_dir) = ctx.agent_dir {
-        user_dirs.push(agent_dir.clone());
+        user_dirs.push((agent_dir.clone(), ""));
     }
     if let Some(ref home_dir) = ctx.home {
-        user_dirs.push(home_dir.join(".agents"));
-        user_dirs.push(home_dir.join(".agent"));
+        user_dirs.push((home_dir.clone(), ".agents"));
+        user_dirs.push((home_dir.clone(), ".agent"));
     }
 
     probe_system_override_dirs(
@@ -184,10 +186,13 @@ pub fn discover_append_system_prompt(
 
     for ancestor in &ancestors {
         for dot_dir in [".oms", ".agents", ".agent"] {
-            let dir = ancestor.dir.join(dot_dir);
-            if let Some((path, raw)) =
-                read_non_empty_override(&dir, "APPEND_SYSTEM.md", max_file_bytes, warnings)
-            {
+            if let Some((path, raw)) = read_non_empty_override(
+                &ancestor.dir,
+                dot_dir,
+                "APPEND_SYSTEM.md",
+                max_file_bytes,
+                warnings,
+            ) {
                 let expanded = expand_at_imports(&raw, &path, workspace_root, at_import_config)?;
                 for import_warn in expanded.warnings {
                     warnings.push(format!("APPEND_SYSTEM.md @import warning: {import_warn:?}"));
@@ -199,7 +204,7 @@ pub fn discover_append_system_prompt(
 
     if let Some(ref agent_dir) = ctx.agent_dir {
         if let Some((path, raw)) =
-            read_non_empty_override(agent_dir, "APPEND_SYSTEM.md", max_file_bytes, warnings)
+            read_non_empty_override(agent_dir, "", "APPEND_SYSTEM.md", max_file_bytes, warnings)
         {
             return Ok(Some((path, raw)));
         }
@@ -223,10 +228,13 @@ pub fn discover_title_system_prompt(
 
     for ancestor in ctx.project_ancestors() {
         for dot_dir in [".oms", ".agents", ".agent"] {
-            let dir = ancestor.dir.join(dot_dir);
-            if let Some((path, content)) =
-                read_non_empty_override(&dir, "TITLE_SYSTEM.md", effective_limit, warnings)
-            {
+            if let Some((path, content)) = read_non_empty_override(
+                &ancestor.dir,
+                dot_dir,
+                "TITLE_SYSTEM.md",
+                effective_limit,
+                warnings,
+            ) {
                 let content_digest = ContentDigest::sha256_of(content.as_bytes());
                 return TitleSystemPrompt {
                     content,
@@ -240,7 +248,7 @@ pub fn discover_title_system_prompt(
 
     if let Some(ref agent_dir) = ctx.agent_dir {
         if let Some((path, content)) =
-            read_non_empty_override(agent_dir, "TITLE_SYSTEM.md", effective_limit, warnings)
+            read_non_empty_override(agent_dir, "", "TITLE_SYSTEM.md", effective_limit, warnings)
         {
             let content_digest = ContentDigest::sha256_of(content.as_bytes());
             return TitleSystemPrompt {
@@ -310,7 +318,7 @@ pub fn compose_append_prompt(
     }
 }
 
-pub(crate) fn resolve_append_prompt(
+pub(super) fn resolve_append_prompt(
     ctx: &DiscoveryContext,
     cli_append: Option<&OverrideContent>,
     max_file_bytes: usize,
@@ -325,9 +333,21 @@ pub(crate) fn resolve_append_prompt(
             }
             OverrideContent::LiteralFile(path) | OverrideContent::TemplateFile(path) => {
                 let raw = read_explicit_override_file(path, max_file_bytes, "cli_append")?;
-                let expanded = if path.starts_with(ctx.workspace_root()) {
-                    let result =
-                        expand_at_imports(&raw, path, ctx.workspace_root(), at_import_config)?;
+                // Canonicalize `path` before checking workspace containment so non-canonical OS
+                // paths (macOS `/var` vs `/private/var`, Windows 8.3 short paths) match the
+                // canonical `ctx.workspace_root()` cleanly (CS-45, CS-48).
+                let canonical_in_workspace = canonicalize(path).ok().filter(|canonical_path| {
+                    WorkspaceBoundary::new(ctx.workspace_root())
+                        .and_then(|boundary| boundary.resolve(canonical_path))
+                        .is_ok()
+                });
+                let expanded = if let Some(canonical_path) = canonical_in_workspace {
+                    let result = expand_at_imports(
+                        &raw,
+                        &canonical_path,
+                        ctx.workspace_root(),
+                        at_import_config,
+                    )?;
                     for import_warn in result.warnings {
                         warnings.push(format!("CLI append @import warning: {import_warn:?}"));
                     }
@@ -347,7 +367,7 @@ pub(crate) fn resolve_append_prompt(
     )
 }
 
-pub(crate) fn resolve_block0_override(
+pub(super) fn resolve_block0_override(
     ctx: &DiscoveryContext,
     cli: &CliPromptOverrides,
     model_overrides: &[ModelPromptOverride],
@@ -472,16 +492,16 @@ fn read_optional_model_override_file(
 }
 
 fn probe_system_override_dirs(
-    dirs: &[PathBuf],
+    dirs: &[(PathBuf, &str)],
     level: DiscoveryLevel,
     workspace_root: Option<&Path>,
     max_file_bytes: usize,
     at_import_config: AtImportConfig,
     warnings: &mut Vec<String>,
 ) -> Result<Option<DiscoveredSystemOverride>, ContextDiscoveryError> {
-    for dir in dirs {
+    for (anchor_dir, rel_dir) in dirs {
         if let Some((path, raw)) =
-            read_non_empty_override(dir, "SYSTEM.md", max_file_bytes, warnings)
+            read_non_empty_override(anchor_dir, rel_dir, "SYSTEM.md", max_file_bytes, warnings)
         {
             let content = if let Some(root) = workspace_root {
                 let expanded = expand_at_imports(&raw, &path, root, at_import_config)?;
@@ -501,10 +521,14 @@ fn probe_system_override_dirs(
         }
     }
 
-    for dir in dirs {
-        if let Some((path, raw)) =
-            read_non_empty_override(dir, "SYSTEM_TEMPLATE.md", max_file_bytes, warnings)
-        {
+    for (anchor_dir, rel_dir) in dirs {
+        if let Some((path, raw)) = read_non_empty_override(
+            anchor_dir,
+            rel_dir,
+            "SYSTEM_TEMPLATE.md",
+            max_file_bytes,
+            warnings,
+        ) {
             return Ok(Some(DiscoveredSystemOverride {
                 is_template: true,
                 level,
@@ -518,13 +542,15 @@ fn probe_system_override_dirs(
 }
 
 fn read_non_empty_override(
-    dir: &Path,
+    anchor_dir: &Path,
+    rel_dir: &str,
     file_name: &str,
     max_file_bytes: usize,
     warnings: &mut Vec<String>,
 ) -> Option<(PathBuf, String)> {
-    let full_path = dir.join(file_name);
-    match read_confined_file_in_dir(dir, file_name, max_file_bytes) {
+    let rel_path = join_rel_path(rel_dir, file_name);
+    let full_path = join_fs_rel(anchor_dir, &rel_path);
+    match read_confined_file_in_dir(anchor_dir, &rel_path, max_file_bytes) {
         SafeTextRead::Missing => None,
         SafeTextRead::Blocked { reason } => {
             warnings.push(format!(

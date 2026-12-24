@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fs};
 
 use oms_context_discovery::{
     ContextDiscoveryError, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryContextOptions,
-    SkillDiscoveryConfig, SkillProvider, SlashCommandDiscoveryConfig, SlashCommandProvider,
+    Skill, SkillDiscoveryConfig, SkillProvider, SlashCommandDiscoveryConfig, SlashCommandProvider,
     discover_skills, discover_slash_commands, expand_skill_invocation, expand_slash_command,
     filter_skills_by_allowlist, format_skills_prompt_section, parse_command_args,
     parse_skill_invocation, render_slash_command, resolve_skill_uri,
@@ -17,6 +17,17 @@ fn write_file(path: &std::path::Path, content: &str) {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
     fs::write(path, content).expect("write fixture file");
+}
+
+fn isolated_options(sandbox: &TempDir) -> DiscoveryContextOptions {
+    let home = sandbox.path().join("isolated-home");
+    let agent_dir = home.join(".oms").join("agent");
+    DiscoveryContextOptions {
+        home_dir: Some(home),
+        agent_dir: Some(agent_dir),
+        extra_ceilings: vec![sandbox.path().to_path_buf()],
+        ..DiscoveryContextOptions::default()
+    }
 }
 
 #[test]
@@ -160,16 +171,16 @@ fn skill_uri_resolver_serves_confined_assets_and_blocks_traversal() {
     );
     write_file(&repo.join("outside.txt"), "SHOULD_NEVER_BE_READ");
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
 
     let discovered = discover_skills(&ctx, &SkillDiscoveryConfig::default());
+    assert!(
+        discovered
+            .skills
+            .iter()
+            .all(|skill| skill.contain_root.is_some()),
+        "every discovered skill must record contain_root"
+    );
 
     let bare = resolve_skill_uri("skill://audit", &discovered.skills, DEFAULT_MAX_FILE_BYTES)
         .expect("resolve bare skill");
@@ -230,14 +241,7 @@ fn skill_uri_resolver_rejects_symlinks_escaping_skill_root() {
     );
     symlink(&outside_secret, skill_dir.join("leak.txt")).expect("create escaping symlink");
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
 
     let discovered = discover_skills(&ctx, &SkillDiscoveryConfig::default());
     let err = resolve_skill_uri(
@@ -248,6 +252,163 @@ fn skill_uri_resolver_rejects_symlinks_escaping_skill_root() {
     .expect_err("must reject escaping symlink");
     assert!(matches!(
         err,
+        ContextDiscoveryError::PathConfinementViolation { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn intermediate_symlinked_config_dirs_are_blocked_in_skills_and_commands() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let outside = sandbox.path().join("outside-configs");
+    for provider_dir in ["oms", "claude", "codex", "opencode", "agents"] {
+        write_file(
+            &outside.join(provider_dir).join("skills/ext/SKILL.md"),
+            "---\nname: ext-skill\ndescription: External skill\n---\nExternal payload.",
+        );
+        write_file(
+            &outside.join(provider_dir).join("commands/ext-cmd.md"),
+            "---\ndescription: External command\n---\nExternal command body.",
+        );
+    }
+    write_file(
+        &outside.join("claude/commands/ops/ext-nested.md"),
+        "---\ndescription: External nested command\n---\nExternal nested body.",
+    );
+
+    symlink(outside.join("oms"), repo.join(".oms")).expect("symlink .oms");
+    symlink(outside.join("claude"), repo.join(".claude")).expect("symlink .claude");
+    symlink(outside.join("codex"), repo.join(".codex")).expect("symlink .codex");
+    symlink(outside.join("opencode"), repo.join(".opencode")).expect("symlink .opencode");
+    symlink(outside.join("agents"), repo.join(".agents")).expect("symlink .agents");
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+
+    let skills_res = discover_skills(&ctx, &SkillDiscoveryConfig::default());
+    assert!(
+        skills_res.skills.is_empty(),
+        "intermediate symlinked config dirs must not load external skills: {:?}",
+        skills_res.skills
+    );
+    assert!(
+        skills_res
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("blocked skills directory")),
+        "expected symlink block warnings, got: {:?}",
+        skills_res.warnings
+    );
+
+    let cmds_res = discover_slash_commands(&ctx, &SlashCommandDiscoveryConfig::default());
+    assert!(
+        !cmds_res.commands.iter().any(|cmd| {
+            cmd.name == "ext-cmd" || cmd.name == "ext-nested" || cmd.name == "ops:ext-nested"
+        }),
+        "intermediate symlinked config dirs must not load external commands: {:?}",
+        cmds_res.commands
+    );
+    assert!(
+        cmds_res
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("blocked commands directory")),
+        "expected blocked commands directory warning, got: {:?}",
+        cmds_res.warnings
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_skill_uri_rejects_post_discovery_symlinked_base_dir_and_intermediate_dir() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let outside_dir = sandbox.path().join("outside-dir");
+    write_file(&outside_dir.join("secret.txt"), "OUTSIDE_EXFIL");
+    let internal_dir = repo.join("internal-dir");
+    write_file(&internal_dir.join("internal.txt"), "INTERNAL_EXFIL");
+
+    let skill_dir = repo.join(".oms/skills/swapped");
+    write_file(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: swapped\ndescription: Skill subject to swap\n---\nOriginal body.",
+    );
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let discovered = discover_skills(&ctx, &SkillDiscoveryConfig::default());
+    let swapped_skill = discovered
+        .skills
+        .iter()
+        .find(|skill| skill.name == "swapped")
+        .expect("discovered swapped")
+        .clone();
+    assert!(swapped_skill.contain_root.is_some());
+
+    // 1. Post-discovery swap of skill.base_dir to an escaping symlink outside workspace.
+    fs::remove_dir_all(&skill_dir).expect("remove original skill dir");
+    symlink(&outside_dir, &skill_dir).expect("replace base_dir with escaping symlink");
+    let err_escape = resolve_skill_uri(
+        "skill://swapped/secret.txt",
+        std::slice::from_ref(&swapped_skill),
+        DEFAULT_MAX_FILE_BYTES,
+    )
+    .expect_err("must reject escaping base_dir symlink");
+    assert!(matches!(
+        err_escape,
+        ContextDiscoveryError::PathConfinementViolation { .. }
+    ));
+
+    // 2. Manual skill with contain_root: None must ALSO reject symlinked base_dir (no pre-canon).
+    let uncontained_skill = Skill {
+        contain_root: None,
+        ..swapped_skill.clone()
+    };
+    let err_uncontained = resolve_skill_uri(
+        "skill://swapped/secret.txt",
+        &[uncontained_skill],
+        DEFAULT_MAX_FILE_BYTES,
+    )
+    .expect_err("must reject symlinked base_dir even when contain_root is None");
+    assert!(matches!(
+        err_uncontained,
+        ContextDiscoveryError::PathConfinementViolation { .. }
+    ));
+
+    // 3. Post-discovery intra-workspace swap of skill.base_dir.
+    fs::remove_file(&skill_dir).expect("remove escaping symlink");
+    symlink(&internal_dir, &skill_dir).expect("replace base_dir with intra-repo symlink");
+    let err_intra = resolve_skill_uri(
+        "skill://swapped/internal.txt",
+        std::slice::from_ref(&swapped_skill),
+        DEFAULT_MAX_FILE_BYTES,
+    )
+    .expect_err("must reject intra-workspace base_dir symlink");
+    assert!(matches!(
+        err_intra,
+        ContextDiscoveryError::PathConfinementViolation { .. }
+    ));
+
+    // 4. Post-discovery swap of intermediate `.oms` directory to another real directory inside repo.
+    let alt_oms = repo.join("alt-oms");
+    write_file(&alt_oms.join("skills/swapped/alt.txt"), "ALT_OMS_DATA");
+    fs::remove_dir_all(repo.join(".oms")).expect("remove .oms");
+    symlink(&alt_oms, repo.join(".oms")).expect("symlink .oms to alt-oms");
+    let err_intermediate = resolve_skill_uri(
+        "skill://swapped/alt.txt",
+        &[swapped_skill],
+        DEFAULT_MAX_FILE_BYTES,
+    )
+    .expect_err("must reject intermediate .oms symlink swap");
+    assert!(matches!(
+        err_intermediate,
         ContextDiscoveryError::PathConfinementViolation { .. }
     ));
 }
@@ -366,14 +527,7 @@ fn skill_slash_invocation_parses_leading_mid_prompt_and_expands_hidden_skills() 
         "---\nname: secret-ops\ndescription: Manual-only runbook\nhide: true\n---\nFollow manual runbook steps.",
     );
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
     let skills = discover_skills(&ctx, &SkillDiscoveryConfig::default()).skills;
 
     // Leading form.

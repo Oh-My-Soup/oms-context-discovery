@@ -7,12 +7,18 @@
 use std::path::PathBuf;
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{FsSafeError, SafeDir, WorkspaceBoundary, validate_relative_path};
+use oms_platform_fs_safe::{
+    BoundedRead, FsSafeError, SafeDir, WorkspaceBoundary, slash_text, validate_relative_path,
+};
 use oms_platform_user::canonicalize;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
-use crate::{error::ContextDiscoveryError, fs_utils::DEFAULT_MAX_FILE_BYTES, skills::Skill};
+use crate::{
+    error::ContextDiscoveryError,
+    fs_utils::{DEFAULT_MAX_FILE_BYTES, join_fs_rel, join_rel_path},
+    skills::Skill,
+};
 
 /// Canonical URI scheme prefix for skills.
 pub const SKILL_URI_SCHEME: &str = "skill://";
@@ -91,66 +97,62 @@ pub fn resolve_skill_uri(
         rel_path
     };
 
-    let canonical_base = canonicalize(&skill.base_dir).map_err(|source| {
-        ContextDiscoveryError::PathConfinementViolation {
-            target: trimmed.to_owned(),
-            reason: format!("skill base directory cannot be resolved: {source}"),
-        }
-    })?;
-
-    if let Some(ref contain_root) = skill.contain_root {
-        let boundary = WorkspaceBoundary::new(contain_root)?;
-        let _contained_base = boundary.resolve(&canonical_base).map_err(|error| {
-            ContextDiscoveryError::PathConfinementViolation {
-                target: trimmed.to_owned(),
-                reason: error.to_string(),
-            }
-        })?;
-    }
-
-    // Verify lexical + symlink containment of the target path before opening, and ALSO open
-    // strictly via `SafeDir` (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` / `O_NOFOLLOW`).
-    let skill_boundary = WorkspaceBoundary::new(&canonical_base)?;
-    let contained = skill_boundary
-        .resolve(std::path::Path::new(&target_rel))
-        .map_err(|error| ContextDiscoveryError::PathConfinementViolation {
-            target: trimmed.to_owned(),
-            reason: error.to_string(),
-        })?;
-
-    let safe_base = SafeDir::open(&canonical_base).map_err(|error| {
-        ContextDiscoveryError::PathConfinementViolation {
-            target: trimmed.to_owned(),
-            reason: error.to_string(),
-        }
-    })?;
-
     let effective_limit = if max_bytes == 0 {
         DEFAULT_MAX_FILE_BYTES
     } else {
         max_bytes
     };
 
-    let bounded = safe_base
-        .read_file_bounded(&target_rel, effective_limit)
-        .map_err(|error| match error {
-            FsSafeError::NotFound { .. } => ContextDiscoveryError::NotFound {
+    let (bounded, source_path) = if let Some(ref contain_root) = skill.contain_root {
+        let boundary = WorkspaceBoundary::new(contain_root)?;
+        let contained_base = boundary.resolve(&skill.base_dir).map_err(|error| {
+            ContextDiscoveryError::PathConfinementViolation {
                 target: trimmed.to_owned(),
-            },
-            FsSafeError::SymlinkBlocked { .. }
-            | FsSafeError::PathEscape { .. }
-            | FsSafeError::PathTraversal { .. }
-            | FsSafeError::AbsolutePathNotAllowed { .. } => {
-                ContextDiscoveryError::PathConfinementViolation {
-                    target: trimmed.to_owned(),
-                    reason: error.to_string(),
-                }
+                reason: error.to_string(),
             }
-            other => ContextDiscoveryError::UnreadableResource {
-                target: trimmed.to_owned(),
-                reason: other.to_string(),
-            },
         })?;
+        // Open `skill.base_dir` directly without pre-canonicalizing so a symlink on `base_dir`
+        // itself is rejected fail-closed (`O_NOFOLLOW` / `FILE_OPEN_REPARSE_POINT`).
+        let _safe_base = SafeDir::open(&skill.base_dir).map_err(|error| {
+            ContextDiscoveryError::PathConfinementViolation {
+                target: trimmed.to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
+        let base_rel = slash_text(&contained_base.relative).ok_or_else(|| {
+            ContextDiscoveryError::PathConfinementViolation {
+                target: trimmed.to_owned(),
+                reason: "skill base directory path is not valid UTF-8".to_owned(),
+            }
+        })?;
+        let rel_from_contain = join_rel_path(&base_rel, &target_rel);
+        // Traverse from `contain_root` down to `target_rel` via `SafeDir` so any symlinked
+        // intermediate config directory (e.g. `.oms`, `skills`, or the skill dir) is blocked.
+        let safe_contain = SafeDir::open(contain_root).map_err(|error| {
+            ContextDiscoveryError::PathConfinementViolation {
+                target: trimmed.to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
+        let read =
+            read_confined_skill_file(&safe_contain, &rel_from_contain, effective_limit, trimmed)?;
+        let canonical_base =
+            canonicalize(&skill.base_dir).unwrap_or_else(|_| skill.base_dir.clone());
+        (read, join_fs_rel(&canonical_base, &target_rel))
+    } else {
+        // Open `skill.base_dir` directly without pre-canonicalizing so a symlink on `base_dir`
+        // itself is rejected fail-closed (`O_NOFOLLOW` / `FILE_OPEN_REPARSE_POINT`).
+        let safe_base = SafeDir::open(&skill.base_dir).map_err(|error| {
+            ContextDiscoveryError::PathConfinementViolation {
+                target: trimmed.to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
+        let read = read_confined_skill_file(&safe_base, &target_rel, effective_limit, trimmed)?;
+        let canonical_base =
+            canonicalize(&skill.base_dir).unwrap_or_else(|_| skill.base_dir.clone());
+        (read, join_fs_rel(&canonical_base, &target_rel))
+    };
 
     let content = String::from_utf8(bounded.bytes).map_err(|error| {
         ContextDiscoveryError::UnreadableResource {
@@ -164,12 +166,40 @@ pub fn resolve_skill_uri(
         uri: trimmed.to_owned(),
         skill_name: skill.name.clone(),
         rel_path: target_rel.clone(),
-        source_path: contained.absolute,
+        source_path,
         content,
         content_type: infer_content_type(&target_rel).to_owned(),
         content_digest,
         truncated: bounded.truncated,
     })
+}
+
+fn read_confined_skill_file(
+    safe_dir: &SafeDir,
+    rel_path: &str,
+    effective_limit: usize,
+    uri: &str,
+) -> Result<BoundedRead, ContextDiscoveryError> {
+    safe_dir
+        .read_file_bounded(rel_path, effective_limit)
+        .map_err(|error| match error {
+            FsSafeError::NotFound { .. } => ContextDiscoveryError::NotFound {
+                target: uri.to_owned(),
+            },
+            FsSafeError::SymlinkBlocked { .. }
+            | FsSafeError::PathEscape { .. }
+            | FsSafeError::PathTraversal { .. }
+            | FsSafeError::AbsolutePathNotAllowed { .. } => {
+                ContextDiscoveryError::PathConfinementViolation {
+                    target: uri.to_owned(),
+                    reason: error.to_string(),
+                }
+            }
+            other => ContextDiscoveryError::UnreadableResource {
+                target: uri.to_owned(),
+                reason: other.to_string(),
+            },
+        })
 }
 
 fn match_skill_and_relpath<'skills>(

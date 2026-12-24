@@ -229,6 +229,13 @@ pub fn discover_project_context(
         }
     }
 
+    // Filter excluded `AGENTS.md` files BEFORE containment deduplication so a closer `AGENTS.md`
+    // that contains an ancestor `CLAUDE.md` does not deduplicate away `CLAUDE.md` before
+    // `AGENTS.md` itself is dropped for subagents.
+    if config.exclude_agents_md {
+        raw_files.retain(|file| !is_agents_md_filename(&file.path));
+    }
+
     // Order farthest-ancestor-first (depth descending); at equal depth, deterministic source/path order.
     raw_files.sort_by(|left, right| {
         right
@@ -243,10 +250,7 @@ pub fn discover_project_context(
             .then_with(|| left.display_path.cmp(&right.display_path))
     });
 
-    let mut files = dedupe_contained_context_files(raw_files);
-    if config.exclude_agents_md {
-        files.retain(|file| !is_agents_md_filename(&file.path));
-    }
+    let files = dedupe_contained_context_files(raw_files);
 
     let nested_agents_md = if config.scan_nested_agents_md && !config.exclude_agents_md {
         discover_nested_agents_md(

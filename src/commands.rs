@@ -15,7 +15,7 @@ use std::{
 };
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig, walk_confined};
+use oms_platform_fs_safe::EntryKind;
 use serde::{Deserialize, Serialize};
 
 pub use self::builtins::{
@@ -26,7 +26,8 @@ use crate::{
     frontmatter::{FrontmatterValue, parse_frontmatter},
     fs_utils::{
         DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel,
-        SafeTextRead, list_confined_dir, read_confined_file_in_dir, read_confined_utf8,
+        SafeTextRead, join_fs_rel, join_rel_path, list_confined_subdir, open_confined_anchor,
+        read_confined_utf8,
     },
 };
 
@@ -183,10 +184,13 @@ pub fn discover_slash_commands(
     if config.sources.contains(&SlashCommandSource::OmsProject) {
         for ancestor in &ancestors {
             scan_flat_markdown_commands(
-                &ancestor.dir.join(".oms").join("commands"),
-                SlashCommandProvider::Native,
-                DiscoveryLevel::Project,
-                config,
+                &FlatCommandScanSpec {
+                    anchor_dir: &ancestor.dir,
+                    rel_dir: ".oms/commands",
+                    provider: SlashCommandProvider::Native,
+                    level: DiscoveryLevel::Project,
+                    config,
+                },
                 &mut seen_names,
                 &mut commands,
                 &mut warnings,
@@ -197,10 +201,13 @@ pub fn discover_slash_commands(
     if config.sources.contains(&SlashCommandSource::OmsUser) {
         if let Some(ref agent_dir) = ctx.agent_dir {
             scan_flat_markdown_commands(
-                &agent_dir.join("commands"),
-                SlashCommandProvider::Native,
-                DiscoveryLevel::User,
-                config,
+                &FlatCommandScanSpec {
+                    anchor_dir: agent_dir,
+                    rel_dir: "commands",
+                    provider: SlashCommandProvider::Native,
+                    level: DiscoveryLevel::User,
+                    config,
+                },
                 &mut seen_names,
                 &mut commands,
                 &mut warnings,
@@ -211,7 +218,8 @@ pub fn discover_slash_commands(
     if config.sources.contains(&SlashCommandSource::ClaudeProject) {
         for ancestor in &ancestors {
             scan_claude_markdown_commands(
-                &ancestor.dir.join(".claude").join("commands"),
+                &ancestor.dir,
+                ".claude/commands",
                 config,
                 &mut seen_names,
                 &mut commands,
@@ -222,12 +230,15 @@ pub fn discover_slash_commands(
 
     if config.sources.contains(&SlashCommandSource::AgentsProject) {
         for ancestor in &ancestors {
-            for dot_dir in [".agent", ".agents"] {
+            for rel_dir in [".agent/commands", ".agents/commands"] {
                 scan_flat_markdown_commands(
-                    &ancestor.dir.join(dot_dir).join("commands"),
-                    SlashCommandProvider::Agents,
-                    DiscoveryLevel::Project,
-                    config,
+                    &FlatCommandScanSpec {
+                        anchor_dir: &ancestor.dir,
+                        rel_dir,
+                        provider: SlashCommandProvider::Agents,
+                        level: DiscoveryLevel::Project,
+                        config,
+                    },
                     &mut seen_names,
                     &mut commands,
                     &mut warnings,
@@ -238,12 +249,15 @@ pub fn discover_slash_commands(
 
     if config.sources.contains(&SlashCommandSource::AgentsUser) {
         if let Some(ref home_dir) = ctx.home {
-            for dot_dir in [".agent", ".agents"] {
+            for rel_dir in [".agent/commands", ".agents/commands"] {
                 scan_flat_markdown_commands(
-                    &home_dir.join(dot_dir).join("commands"),
-                    SlashCommandProvider::Agents,
-                    DiscoveryLevel::User,
-                    config,
+                    &FlatCommandScanSpec {
+                        anchor_dir: home_dir,
+                        rel_dir,
+                        provider: SlashCommandProvider::Agents,
+                        level: DiscoveryLevel::User,
+                        config,
+                    },
                     &mut seen_names,
                     &mut commands,
                     &mut warnings,
@@ -258,10 +272,13 @@ pub fn discover_slash_commands(
     {
         for ancestor in &ancestors {
             scan_flat_markdown_commands(
-                &ancestor.dir.join(".opencode").join("commands"),
-                SlashCommandProvider::Opencode,
-                DiscoveryLevel::Project,
-                config,
+                &FlatCommandScanSpec {
+                    anchor_dir: &ancestor.dir,
+                    rel_dir: ".opencode/commands",
+                    provider: SlashCommandProvider::Opencode,
+                    level: DiscoveryLevel::Project,
+                    config,
+                },
                 &mut seen_names,
                 &mut commands,
                 &mut warnings,
@@ -296,35 +313,53 @@ pub fn discover_slash_commands(
     SlashCommandDiscoveryResult { commands, warnings }
 }
 
-fn scan_flat_markdown_commands(
-    dir: &Path,
+struct FlatCommandScanSpec<'scope> {
+    anchor_dir: &'scope Path,
+    rel_dir: &'scope str,
     provider: SlashCommandProvider,
     level: DiscoveryLevel,
-    config: &SlashCommandDiscoveryConfig,
+    config: &'scope SlashCommandDiscoveryConfig,
+}
+
+fn scan_flat_markdown_commands(
+    spec: &FlatCommandScanSpec<'_>,
     seen_names: &mut BTreeSet<String>,
     commands: &mut Vec<SlashCommand>,
     warnings: &mut Vec<String>,
 ) {
-    let entries = match list_confined_dir(dir, config.max_entries_per_dir) {
-        Ok(Some((entries, truncated))) => {
-            if truncated {
-                warnings.push(format!(
-                    "commands directory `{}` exceeded {} entries; truncating listing",
-                    dir.display(),
-                    config.max_entries_per_dir
-                ));
-            }
-            entries
-        }
+    let display_dir = join_fs_rel(spec.anchor_dir, spec.rel_dir);
+    let safe_anchor = match open_confined_anchor(spec.anchor_dir) {
+        Ok(Some(opened)) => opened,
         Ok(None) => return,
         Err(reason) => {
             warnings.push(format!(
                 "blocked commands directory `{}`: {reason}",
-                dir.display()
+                display_dir.display()
             ));
             return;
         }
     };
+    let entries =
+        match list_confined_subdir(&safe_anchor, spec.rel_dir, spec.config.max_entries_per_dir) {
+            Ok(Some((entries, truncated))) => {
+                if truncated {
+                    warnings.push(format!(
+                        "commands directory `{}` exceeded {} entries; truncating listing",
+                        display_dir.display(),
+                        spec.config.max_entries_per_dir
+                    ));
+                }
+                entries
+            }
+            Ok(None) => return,
+            Err(reason) => {
+                warnings.push(format!(
+                    "blocked commands directory `{}`: {reason}",
+                    display_dir.display()
+                ));
+                return;
+            }
+        };
 
     for entry in entries {
         if commands.len() >= MAX_DISCOVERED_COMMANDS {
@@ -344,8 +379,9 @@ fn scan_flat_markdown_commands(
             continue;
         }
 
-        let file_path = dir.join(&entry.name);
-        match read_confined_file_in_dir(dir, &entry.name, config.max_file_bytes) {
+        let entry_rel = join_rel_path(spec.rel_dir, &entry.name);
+        let file_path = join_fs_rel(spec.anchor_dir, &entry_rel);
+        match read_confined_utf8(&safe_anchor, &entry_rel, spec.config.max_file_bytes) {
             SafeTextRead::Missing => {}
             SafeTextRead::Blocked { reason } => {
                 warnings.push(format!(
@@ -358,11 +394,17 @@ fn scan_flat_markdown_commands(
                     warnings.push(format!(
                         "slash command `{}` exceeded {} byte limit and was truncated",
                         file_path.display(),
-                        config.max_file_bytes
+                        spec.config.max_file_bytes
                     ));
                 }
-                let command =
-                    build_slash_command(stem, &content, provider, level, Some(file_path), warnings);
+                let command = build_slash_command(
+                    stem,
+                    &content,
+                    spec.provider,
+                    spec.level,
+                    Some(file_path),
+                    warnings,
+                );
                 if seen_names.insert(command.name.clone()) {
                     commands.push(command);
                 }
@@ -372,40 +414,118 @@ fn scan_flat_markdown_commands(
 }
 
 fn scan_claude_markdown_commands(
-    dir: &Path,
+    anchor_dir: &Path,
+    rel_dir: &str,
     config: &SlashCommandDiscoveryConfig,
     seen_names: &mut BTreeSet<String>,
     commands: &mut Vec<SlashCommand>,
     warnings: &mut Vec<String>,
 ) {
-    let Ok(safe_dir) = SafeDir::open(dir) else {
-        return;
+    let display_dir = join_fs_rel(anchor_dir, rel_dir);
+    let safe_anchor = match open_confined_anchor(anchor_dir) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return,
+        Err(reason) => {
+            warnings.push(format!(
+                "blocked commands directory `{}`: {reason}",
+                display_dir.display()
+            ));
+            return;
+        }
     };
-    let walk_cfg = WalkConfig {
-        max_depth: MAX_NESTED_COMMAND_DEPTH,
-        max_entries: config.max_entries_per_dir,
-        follow_symlinks: false,
-        include_hidden: false,
-        exclude_patterns: Vec::new(),
-        respect_gitignore_names: true,
-    };
-    let Ok(mut report) = walk_confined(&safe_dir, &walk_cfg) else {
-        return;
-    };
-    report.sort_by_path();
+
+    let mut discovered_files: Vec<String> = Vec::new();
+    let mut scanned_entries: usize = 0;
+    let mut stack: Vec<(String, usize)> = vec![(String::new(), 0)];
+
+    while let Some((sub_rel, depth)) = stack.pop() {
+        let current_rel = join_rel_path(rel_dir, &sub_rel);
+        let remaining = config.max_entries_per_dir.saturating_sub(scanned_entries);
+        if remaining == 0 {
+            warnings.push(format!(
+                "commands directory `{}` exceeded {} entries; truncating listing",
+                display_dir.display(),
+                config.max_entries_per_dir
+            ));
+            break;
+        }
+        let entries = match list_confined_subdir(&safe_anchor, &current_rel, remaining) {
+            Ok(Some((entries, truncated))) => {
+                if truncated {
+                    warnings.push(format!(
+                        "commands directory `{}` exceeded {} entries; truncating listing",
+                        display_dir.display(),
+                        config.max_entries_per_dir
+                    ));
+                }
+                entries
+            }
+            Ok(None) => continue,
+            Err(reason) => {
+                warnings.push(format!(
+                    "blocked commands directory `{}`: {reason}",
+                    join_fs_rel(anchor_dir, &current_rel).display()
+                ));
+                continue;
+            }
+        };
+
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            if scanned_entries >= config.max_entries_per_dir {
+                break;
+            }
+            scanned_entries = scanned_entries.saturating_add(1);
+            if entry.name.starts_with('.') {
+                continue;
+            }
+            let entry_sub_rel = join_rel_path(&sub_rel, &entry.name);
+            match entry.kind {
+                EntryKind::File => {
+                    if entry_sub_rel.strip_suffix(".md").is_some() {
+                        discovered_files.push(entry_sub_rel);
+                    }
+                }
+                EntryKind::Directory => {
+                    let next_depth = depth.saturating_add(1);
+                    if next_depth < MAX_NESTED_COMMAND_DEPTH {
+                        subdirs.push((entry_sub_rel, next_depth));
+                    }
+                }
+                EntryKind::Symlink => {
+                    warnings.push(format!(
+                        "skipping symlinked command entry `{}` under `{}`",
+                        entry_sub_rel,
+                        display_dir.display()
+                    ));
+                }
+                EntryKind::Other => {}
+            }
+        }
+        for subdir in subdirs.into_iter().rev() {
+            stack.push(subdir);
+        }
+    }
+
+    discovered_files.sort();
 
     let mut root_cmds = Vec::new();
     let mut nested_cmds = Vec::new();
-    for entry in report.entries {
-        if entry.file_type != EntryKind::File {
-            continue;
-        }
-        let Some(without_ext) = entry.rel_path.strip_suffix(".md") else {
+    for entry_sub_rel in discovered_files {
+        let Some(without_ext) = entry_sub_rel.strip_suffix(".md") else {
             continue;
         };
-        let file_path = dir.join(&entry.rel_path);
-        match read_confined_utf8(&safe_dir, &entry.rel_path, config.max_file_bytes) {
-            SafeTextRead::Loaded { content, .. } => {
+        let full_rel = join_rel_path(rel_dir, &entry_sub_rel);
+        let file_path = join_fs_rel(anchor_dir, &full_rel);
+        match read_confined_utf8(&safe_anchor, &full_rel, config.max_file_bytes) {
+            SafeTextRead::Loaded { content, truncated } => {
+                if truncated {
+                    warnings.push(format!(
+                        "slash command `{}` exceeded {} byte limit and was truncated",
+                        file_path.display(),
+                        config.max_file_bytes
+                    ));
+                }
                 if without_ext.contains('/') {
                     let alias = without_ext.replace('/', ":");
                     let leaf_name = without_ext

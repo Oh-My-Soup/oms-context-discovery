@@ -166,17 +166,19 @@ impl DiscoveryContext {
                 reason: "additional workspace root must be an absolute path".to_owned(),
             });
         }
+        // Open directly before canonicalizing so a symlink on `root` itself is rejected fail-closed
+        // (`O_NOFOLLOW` / `FILE_OPEN_REPARSE_POINT`) while non-canonical OS parent prefixes
+        // (macOS `/var`, Windows 8.3 short paths) still resolve cleanly.
+        let _root_check =
+            ConfinedRoot::open(root).map_err(|error| ContextDiscoveryError::InvalidDirectory {
+                path: root.to_path_buf(),
+                reason: error.to_string(),
+            })?;
         let canonical_root =
             canonicalize(root).map_err(|source| ContextDiscoveryError::InvalidDirectory {
                 path: root.to_path_buf(),
                 reason: format!("failed to canonicalize additional workspace root: {source}"),
             })?;
-        let _root_check = ConfinedRoot::open(&canonical_root).map_err(|error| {
-            ContextDiscoveryError::InvalidDirectory {
-                path: canonical_root.clone(),
-                reason: error.to_string(),
-            }
-        })?;
         let repo_root = find_vcs_root(&canonical_root, &self.ceilings);
         Ok(Self {
             cwd: canonical_root,
@@ -234,7 +236,7 @@ impl DiscoveryContext {
 
 /// Detect the nearest VCS repository root (`.git` directory/file or `.jj` directory) at or above
 /// `start`, stopping strictly BEFORE any path in `ceilings` (`CS-48`, `CS-49`).
-pub(crate) fn find_vcs_root(start: &Path, ceilings: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+fn find_vcs_root(start: &Path, ceilings: &BTreeSet<PathBuf>) -> Option<PathBuf> {
     let mut current = start.to_path_buf();
     let mut depth: usize = 0;
 
@@ -285,7 +287,7 @@ fn insert_ceiling(ceilings: &mut BTreeSet<PathBuf>, path: &Path) {
 
 /// Normalize a path for cross-platform equality comparisons (lowercasing on Windows, resolving
 /// `.` segments lexically).
-pub(crate) fn normalize_comparison_path(path: &Path) -> PathBuf {
+fn normalize_comparison_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         if component != Component::CurDir {
@@ -366,22 +368,49 @@ pub(crate) fn read_confined_file_in_dir(
     read_confined_utf8(&safe_dir, rel_path, max_bytes)
 }
 
-/// List immediate entries of `dir` safely via [`SafeDir`], returning `None` if the directory does
-/// not exist or `Err(reason)` if blocked (e.g. symlinked directory).
-pub(crate) fn list_confined_dir(
-    dir: &Path,
+/// Open `anchor` safely via [`SafeDir`], returning `Ok(None)` if it does not exist or is not a
+/// directory, or `Err(reason)` if blocked (e.g. symlinked root).
+pub(crate) fn open_confined_anchor(anchor: &Path) -> Result<Option<SafeDir>, String> {
+    match SafeDir::open(anchor) {
+        Ok(opened) => Ok(Some(opened)),
+        Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// List immediate entries of relative subdirectory `rel_dir` strictly beneath `safe_anchor`
+/// (resolving every intermediate component without following symlinks), returning `Ok(None)` if
+/// absent or `Err(reason)` if blocked (e.g. symlinked intermediate or leaf directory).
+pub(crate) fn list_confined_subdir(
+    safe_anchor: &SafeDir,
+    rel_dir: &str,
     max_entries: usize,
 ) -> Result<Option<(Vec<DirEntryInfo>, bool)>, String> {
-    let safe_dir = match SafeDir::open(dir) {
-        Ok(opened) => opened,
-        Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => return Ok(None),
-        Err(error) => return Err(error.to_string()),
-    };
-    match safe_dir.list_dir_page_bounded("", max_entries) {
+    match safe_anchor.list_dir_page_bounded(rel_dir, max_entries) {
         Ok(page) => Ok(Some((page.entries, page.truncated))),
         Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Join two forward-slash relative path segments cleanly without leading or double slashes.
+pub(crate) fn join_rel_path(prefix: &str, leaf: &str) -> String {
+    if prefix.is_empty() {
+        leaf.to_owned()
+    } else if leaf.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}/{leaf}")
+    }
+}
+
+/// Append a forward-slash relative path onto an OS [`Path`] using native path separators.
+pub(crate) fn join_fs_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for segment in rel.split('/').filter(|part| !part.is_empty()) {
+        out.push(segment);
+    }
+    out
 }
 
 /// Validate that `name` is a single safe filename component (no `/`, `\`, `..`, NUL, or empty).

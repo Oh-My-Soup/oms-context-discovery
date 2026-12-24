@@ -12,7 +12,7 @@ use std::{
 };
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{EntryKind, glob_match};
+use oms_platform_fs_safe::{EntryKind, SafeDir, glob_match};
 use serde::{Deserialize, Serialize};
 
 pub use self::{
@@ -26,7 +26,8 @@ use crate::{
     frontmatter::{FrontmatterValue, parse_frontmatter},
     fs_utils::{
         DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel,
-        SafeTextRead, canonical_dedupe_key, list_confined_dir, read_confined_file_in_dir,
+        SafeTextRead, canonical_dedupe_key, join_fs_rel, join_rel_path, list_confined_subdir,
+        open_confined_anchor, read_confined_utf8,
     },
 };
 
@@ -210,7 +211,8 @@ pub fn discover_skills(
         for ancestor in &ancestors {
             scan_skills_dir(
                 &SkillScanSpec {
-                    dir: &ancestor.dir.join(".oms").join("skills"),
+                    anchor_dir: &ancestor.dir,
+                    rel_dir: ".oms/skills",
                     provider: SkillProvider::Native,
                     level: DiscoveryLevel::Project,
                     require_description: true,
@@ -226,7 +228,8 @@ pub fn discover_skills(
         if let Some(ref agent_dir) = ctx.agent_dir {
             scan_skills_dir(
                 &SkillScanSpec {
-                    dir: &agent_dir.join("skills"),
+                    anchor_dir: agent_dir,
+                    rel_dir: "skills",
                     provider: SkillProvider::Native,
                     level: DiscoveryLevel::User,
                     require_description: true,
@@ -242,7 +245,8 @@ pub fn discover_skills(
         for ancestor in &ancestors {
             scan_skills_dir(
                 &SkillScanSpec {
-                    dir: &ancestor.dir.join(".claude").join("skills"),
+                    anchor_dir: &ancestor.dir,
+                    rel_dir: ".claude/skills",
                     provider: SkillProvider::Claude,
                     level: DiscoveryLevel::Project,
                     require_description: false,
@@ -256,10 +260,11 @@ pub fn discover_skills(
     }
     if config.sources.contains(&SkillSource::AgentsProject) {
         for ancestor in &ancestors {
-            for dot_dir in [".agent", ".agents"] {
+            for rel_dir in [".agent/skills", ".agents/skills"] {
                 scan_skills_dir(
                     &SkillScanSpec {
-                        dir: &ancestor.dir.join(dot_dir).join("skills"),
+                        anchor_dir: &ancestor.dir,
+                        rel_dir,
                         provider: SkillProvider::Agents,
                         level: DiscoveryLevel::Project,
                         require_description: false,
@@ -274,10 +279,11 @@ pub fn discover_skills(
     }
     if config.sources.contains(&SkillSource::AgentsUser) {
         if let Some(ref home_dir) = ctx.home {
-            for dot_dir in [".agent", ".agents"] {
+            for rel_dir in [".agent/skills", ".agents/skills"] {
                 scan_skills_dir(
                     &SkillScanSpec {
-                        dir: &home_dir.join(dot_dir).join("skills"),
+                        anchor_dir: home_dir,
+                        rel_dir,
                         provider: SkillProvider::Agents,
                         level: DiscoveryLevel::User,
                         require_description: false,
@@ -294,7 +300,8 @@ pub fn discover_skills(
         for ancestor in &ancestors {
             scan_skills_dir(
                 &SkillScanSpec {
-                    dir: &ancestor.dir.join(".codex").join("skills"),
+                    anchor_dir: &ancestor.dir,
+                    rel_dir: ".codex/skills",
                     provider: SkillProvider::Codex,
                     level: DiscoveryLevel::Project,
                     require_description: false,
@@ -310,7 +317,8 @@ pub fn discover_skills(
         for ancestor in &ancestors {
             scan_skills_dir(
                 &SkillScanSpec {
-                    dir: &ancestor.dir.join(".opencode").join("skills"),
+                    anchor_dir: &ancestor.dir,
+                    rel_dir: ".opencode/skills",
                     provider: SkillProvider::Opencode,
                     level: DiscoveryLevel::Project,
                     require_description: false,
@@ -326,7 +334,8 @@ pub fn discover_skills(
     for custom_dir in &config.custom_directories {
         scan_skills_dir(
             &SkillScanSpec {
-                dir: custom_dir,
+                anchor_dir: custom_dir,
+                rel_dir: "",
                 provider: SkillProvider::Custom,
                 level: DiscoveryLevel::User,
                 require_description: true,
@@ -404,7 +413,8 @@ pub fn discover_skills(
 }
 
 struct SkillScanSpec<'scope> {
-    dir: &'scope Path,
+    anchor_dir: &'scope Path,
+    rel_dir: &'scope str,
     provider: SkillProvider,
     level: DiscoveryLevel,
     require_description: bool,
@@ -417,37 +427,42 @@ fn scan_skills_dir(
     candidates: &mut Vec<ScannedCandidate>,
     warnings: &mut Vec<String>,
 ) {
-    let entries = match list_confined_dir(spec.dir, spec.config.max_entries_per_dir) {
-        Ok(Some((list, truncated))) => {
-            if truncated {
-                warnings.push(format!(
-                    "skills directory `{}` exceeded {} entry limit; truncating listing",
-                    spec.dir.display(),
-                    spec.config.max_entries_per_dir
-                ));
-            }
-            list
-        }
+    let display_dir = join_fs_rel(spec.anchor_dir, spec.rel_dir);
+    let safe_anchor = match open_confined_anchor(spec.anchor_dir) {
+        Ok(Some(opened)) => opened,
         Ok(None) => return,
         Err(reason) => {
             warnings.push(format!(
                 "blocked skills directory `{}`: {reason}",
-                spec.dir.display()
+                display_dir.display()
             ));
             return;
         }
     };
+    let entries =
+        match list_confined_subdir(&safe_anchor, spec.rel_dir, spec.config.max_entries_per_dir) {
+            Ok(Some((list, truncated))) => {
+                if truncated {
+                    warnings.push(format!(
+                        "skills directory `{}` exceeded {} entry limit; truncating listing",
+                        display_dir.display(),
+                        spec.config.max_entries_per_dir
+                    ));
+                }
+                list
+            }
+            Ok(None) => return,
+            Err(reason) => {
+                warnings.push(format!(
+                    "blocked skills directory `{}`: {reason}",
+                    display_dir.display()
+                ));
+                return;
+            }
+        };
 
     if spec.include_self {
-        load_single_skill(
-            spec.dir,
-            spec.provider,
-            spec.level,
-            spec.require_description,
-            spec.config.max_file_bytes,
-            candidates,
-            warnings,
-        );
+        load_single_skill(spec, &safe_anchor, spec.rel_dir, candidates, warnings);
     }
 
     for entry in entries {
@@ -459,35 +474,28 @@ fn scan_skills_dir(
                 warnings.push(format!(
                     "skipping symlinked skill entry `{}` under `{}`",
                     entry.name,
-                    spec.dir.display()
+                    display_dir.display()
                 ));
             }
             continue;
         }
-        let skill_dir = spec.dir.join(&entry.name);
-        load_single_skill(
-            &skill_dir,
-            spec.provider,
-            spec.level,
-            spec.require_description,
-            spec.config.max_file_bytes,
-            candidates,
-            warnings,
-        );
+        let skill_rel_dir = join_rel_path(spec.rel_dir, &entry.name);
+        load_single_skill(spec, &safe_anchor, &skill_rel_dir, candidates, warnings);
     }
 }
 
 fn load_single_skill(
-    skill_dir: &Path,
-    provider: SkillProvider,
-    level: DiscoveryLevel,
-    require_description: bool,
-    max_file_bytes: usize,
+    spec: &SkillScanSpec<'_>,
+    safe_anchor: &SafeDir,
+    skill_rel_dir: &str,
     candidates: &mut Vec<ScannedCandidate>,
     warnings: &mut Vec<String>,
 ) {
+    let skill_dir = join_fs_rel(spec.anchor_dir, skill_rel_dir);
+    let skill_file_rel = join_rel_path(skill_rel_dir, "SKILL.md");
     let skill_file = skill_dir.join("SKILL.md");
-    let content = match read_confined_file_in_dir(skill_dir, "SKILL.md", max_file_bytes) {
+    let content = match read_confined_utf8(safe_anchor, &skill_file_rel, spec.config.max_file_bytes)
+    {
         SafeTextRead::Missing => return,
         SafeTextRead::Blocked { reason } => {
             warnings.push(format!(
@@ -499,8 +507,9 @@ fn load_single_skill(
         SafeTextRead::Loaded { content, truncated } => {
             if truncated {
                 warnings.push(format!(
-                    "skill file `{}` exceeded {max_file_bytes} bytes and was truncated",
-                    skill_file.display()
+                    "skill file `{}` exceeded {} bytes and was truncated",
+                    skill_file.display(),
+                    spec.config.max_file_bytes
                 ));
             }
             content
@@ -527,7 +536,7 @@ fn load_single_skill(
         .and_then(FrontmatterValue::as_str)
         .map_or("", str::trim)
         .to_owned();
-    if require_description && description.is_empty() {
+    if spec.require_description && description.is_empty() {
         warnings.push(format!(
             "skipping skill `{}`: missing required `description` frontmatter",
             skill_file.display()
@@ -565,7 +574,7 @@ fn load_single_skill(
             .and_then(FrontmatterValue::as_bool)
             .unwrap_or(false);
 
-    let namespace = derive_skill_namespace(&skill_file, provider);
+    let namespace = derive_skill_namespace(&skill_file, spec.provider);
     let canonical_file = canonical_dedupe_key(&skill_file);
     let body_digest = ContentDigest::sha256_of(parsed.body.as_bytes());
 
@@ -574,10 +583,10 @@ fn load_single_skill(
         raw_name,
         description,
         file_path: skill_file,
-        base_dir: skill_dir.to_path_buf(),
-        contain_root: None,
-        provider,
-        level,
+        base_dir: skill_dir,
+        contain_root: Some(spec.anchor_dir.to_path_buf()),
+        provider: spec.provider,
+        level: spec.level,
         hide,
         body_digest,
     };
@@ -795,7 +804,7 @@ fn is_valid_raw_skill_name(name: &str) -> bool {
         && name != ".."
 }
 
-pub(crate) fn matches_any_glob(patterns: &[String], candidate: &str) -> bool {
+fn matches_any_glob(patterns: &[String], candidate: &str) -> bool {
     patterns
         .iter()
         .any(|pattern| !pattern.is_empty() && glob_match(pattern, candidate))

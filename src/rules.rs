@@ -25,7 +25,8 @@ use crate::{
     frontmatter::{FrontmatterValue, ParsedDocument, parse_frontmatter},
     fs_utils::{
         DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel,
-        SafeTextRead, list_confined_dir, read_confined_file_in_dir,
+        SafeTextRead, join_fs_rel, join_rel_path, list_confined_subdir, open_confined_anchor,
+        read_confined_file_in_dir, read_confined_utf8,
     },
 };
 
@@ -230,28 +231,39 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
     if config.sources.contains(&RuleSource::OmsProject) {
         for ancestor in &ancestors {
             scan_rules_dir(
-                &ancestor.dir.join(".oms").join("rules"),
-                RuleProvider::Native,
-                DiscoveryLevel::Project,
-                config,
+                &RuleScanSpec {
+                    anchor_dir: &ancestor.dir,
+                    rel_dir: ".oms/rules",
+                    provider: RuleProvider::Native,
+                    level: DiscoveryLevel::Project,
+                    config,
+                },
                 &mut seen_names,
                 &mut rules,
                 &mut warnings,
             );
         }
         for ancestor in &ancestors {
-            let oms_dir = ancestor.dir.join(".oms");
-            if let Some(sticky) = load_sticky_rules_file(
-                &oms_dir,
+            match load_sticky_rules_file(
+                &ancestor.dir,
+                ".oms/RULES.md",
                 "RULES@project",
                 DiscoveryLevel::Project,
                 config.max_file_bytes,
                 &mut warnings,
             ) {
-                if rules.len() < MAX_DISCOVERED_RULES && seen_names.insert(sticky.name.clone()) {
-                    rules.push(sticky);
+                StickyRuleLoad::Missing => {}
+                StickyRuleLoad::Disabled => {
+                    seen_names.insert("RULES@project".to_owned());
+                    break;
                 }
-                break;
+                StickyRuleLoad::Active(sticky) => {
+                    if rules.len() < MAX_DISCOVERED_RULES && seen_names.insert(sticky.name.clone())
+                    {
+                        rules.push(*sticky);
+                    }
+                    break;
+                }
             }
         }
     }
@@ -259,23 +271,34 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
     if config.sources.contains(&RuleSource::OmsUser) {
         if let Some(ref agent_dir) = ctx.agent_dir {
             scan_rules_dir(
-                &agent_dir.join("rules"),
-                RuleProvider::Native,
-                DiscoveryLevel::User,
-                config,
+                &RuleScanSpec {
+                    anchor_dir: agent_dir,
+                    rel_dir: "rules",
+                    provider: RuleProvider::Native,
+                    level: DiscoveryLevel::User,
+                    config,
+                },
                 &mut seen_names,
                 &mut rules,
                 &mut warnings,
             );
-            if let Some(sticky) = load_sticky_rules_file(
+            match load_sticky_rules_file(
                 agent_dir,
+                "RULES.md",
                 "RULES",
                 DiscoveryLevel::User,
                 config.max_file_bytes,
                 &mut warnings,
             ) {
-                if rules.len() < MAX_DISCOVERED_RULES && seen_names.insert(sticky.name.clone()) {
-                    rules.push(sticky);
+                StickyRuleLoad::Missing => {}
+                StickyRuleLoad::Disabled => {
+                    seen_names.insert("RULES".to_owned());
+                }
+                StickyRuleLoad::Active(sticky) => {
+                    if rules.len() < MAX_DISCOVERED_RULES && seen_names.insert(sticky.name.clone())
+                    {
+                        rules.push(*sticky);
+                    }
                 }
             }
         }
@@ -283,12 +306,15 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
 
     if config.sources.contains(&RuleSource::AgentsProject) {
         for ancestor in &ancestors {
-            for dot_dir in [".agent", ".agents"] {
+            for rel_dir in [".agent/rules", ".agents/rules"] {
                 scan_rules_dir(
-                    &ancestor.dir.join(dot_dir).join("rules"),
-                    RuleProvider::Agents,
-                    DiscoveryLevel::Project,
-                    config,
+                    &RuleScanSpec {
+                        anchor_dir: &ancestor.dir,
+                        rel_dir,
+                        provider: RuleProvider::Agents,
+                        level: DiscoveryLevel::Project,
+                        config,
+                    },
                     &mut seen_names,
                     &mut rules,
                     &mut warnings,
@@ -299,12 +325,15 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
 
     if config.sources.contains(&RuleSource::AgentsUser) {
         if let Some(ref home_dir) = ctx.home {
-            for dot_dir in [".agent", ".agents"] {
+            for rel_dir in [".agent/rules", ".agents/rules"] {
                 scan_rules_dir(
-                    &home_dir.join(dot_dir).join("rules"),
-                    RuleProvider::Agents,
-                    DiscoveryLevel::User,
-                    config,
+                    &RuleScanSpec {
+                        anchor_dir: home_dir,
+                        rel_dir,
+                        provider: RuleProvider::Agents,
+                        level: DiscoveryLevel::User,
+                        config,
+                    },
                     &mut seen_names,
                     &mut rules,
                     &mut warnings,
@@ -342,6 +371,12 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
     RuleDiscoveryResult { rules, warnings }
 }
 
+enum ParsedRuleOutcome {
+    Active(Box<Rule>),
+    Disabled,
+    Empty,
+}
+
 /// Parse a single Markdown rule document (returning `None` if `enabled: false` or empty body).
 pub fn parse_rule_markdown(
     rule_name: &str,
@@ -352,6 +387,29 @@ pub fn parse_rule_markdown(
     root_dir: Option<PathBuf>,
     warnings: &mut Vec<String>,
 ) -> Option<Rule> {
+    match parse_rule_markdown_outcome(
+        rule_name,
+        raw_content,
+        provider,
+        level,
+        source_path,
+        root_dir,
+        warnings,
+    ) {
+        ParsedRuleOutcome::Active(rule) => Some(*rule),
+        ParsedRuleOutcome::Disabled | ParsedRuleOutcome::Empty => None,
+    }
+}
+
+fn parse_rule_markdown_outcome(
+    rule_name: &str,
+    raw_content: &str,
+    provider: RuleProvider,
+    level: DiscoveryLevel,
+    source_path: Option<PathBuf>,
+    root_dir: Option<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> ParsedRuleOutcome {
     let parsed: ParsedDocument = parse_frontmatter(raw_content);
     for fm_warning in parsed.warnings {
         warnings.push(format!("rule `{rule_name}`: {fm_warning}"));
@@ -362,8 +420,11 @@ pub fn parse_rule_markdown(
         .get("enabled")
         .and_then(FrontmatterValue::as_bool)
         .unwrap_or(true);
-    if !enabled || parsed.body.trim().is_empty() {
-        return None;
+    if !enabled {
+        return ParsedRuleOutcome::Disabled;
+    }
+    if parsed.body.trim().is_empty() {
+        return ParsedRuleOutcome::Empty;
     }
 
     let description = parsed
@@ -405,7 +466,7 @@ pub fn parse_rule_markdown(
 
     let content_digest = ContentDigest::sha256_of(parsed.body.as_bytes());
 
-    Some(Rule {
+    ParsedRuleOutcome::Active(Box::new(Rule {
         name: rule_name.to_owned(),
         content: parsed.body,
         content_digest,
@@ -424,38 +485,56 @@ pub fn parse_rule_markdown(
         level,
         source_path,
         root_dir,
-    })
+    }))
+}
+
+struct RuleScanSpec<'scope> {
+    anchor_dir: &'scope Path,
+    rel_dir: &'scope str,
+    provider: RuleProvider,
+    level: DiscoveryLevel,
+    config: &'scope RuleDiscoveryConfig,
 }
 
 fn scan_rules_dir(
-    dir: &Path,
-    provider: RuleProvider,
-    level: DiscoveryLevel,
-    config: &RuleDiscoveryConfig,
+    spec: &RuleScanSpec<'_>,
     seen_names: &mut BTreeSet<String>,
     rules: &mut Vec<Rule>,
     warnings: &mut Vec<String>,
 ) {
-    let entries = match list_confined_dir(dir, config.max_entries_per_dir) {
-        Ok(Some((entries, truncated))) => {
-            if truncated {
-                warnings.push(format!(
-                    "rules directory `{}` exceeded {} entries; truncating listing",
-                    dir.display(),
-                    config.max_entries_per_dir
-                ));
-            }
-            entries
-        }
+    let display_dir = join_fs_rel(spec.anchor_dir, spec.rel_dir);
+    let safe_anchor = match open_confined_anchor(spec.anchor_dir) {
+        Ok(Some(opened)) => opened,
         Ok(None) => return,
         Err(reason) => {
             warnings.push(format!(
                 "blocked rules directory `{}`: {reason}",
-                dir.display()
+                display_dir.display()
             ));
             return;
         }
     };
+    let entries =
+        match list_confined_subdir(&safe_anchor, spec.rel_dir, spec.config.max_entries_per_dir) {
+            Ok(Some((entries, truncated))) => {
+                if truncated {
+                    warnings.push(format!(
+                        "rules directory `{}` exceeded {} entries; truncating listing",
+                        display_dir.display(),
+                        spec.config.max_entries_per_dir
+                    ));
+                }
+                entries
+            }
+            Ok(None) => return,
+            Err(reason) => {
+                warnings.push(format!(
+                    "blocked rules directory `{}`: {reason}",
+                    display_dir.display()
+                ));
+                return;
+            }
+        };
 
     for entry in entries {
         if rules.len() >= MAX_DISCOVERED_RULES {
@@ -474,13 +553,14 @@ fn scan_rules_dir(
         if !is_valid_rule_name(rule_name) {
             warnings.push(format!(
                 "skipping rule with invalid name `{rule_name}` in `{}`",
-                dir.display()
+                display_dir.display()
             ));
             continue;
         }
 
-        let file_path = dir.join(&entry.name);
-        match read_confined_file_in_dir(dir, &entry.name, config.max_file_bytes) {
+        let entry_rel = join_rel_path(spec.rel_dir, &entry.name);
+        let file_path = join_fs_rel(spec.anchor_dir, &entry_rel);
+        match read_confined_utf8(&safe_anchor, &entry_rel, spec.config.max_file_bytes) {
             SafeTextRead::Missing => {}
             SafeTextRead::Blocked { reason } => {
                 warnings.push(format!(
@@ -493,46 +573,61 @@ fn scan_rules_dir(
                     warnings.push(format!(
                         "rule file `{}` exceeded {} byte limit and was truncated",
                         file_path.display(),
-                        config.max_file_bytes
+                        spec.config.max_file_bytes
                     ));
                 }
                 if seen_names.contains(rule_name) {
                     continue;
                 }
-                if let Some(rule) = parse_rule_markdown(
+                match parse_rule_markdown_outcome(
                     rule_name,
                     &content,
-                    provider,
-                    level,
+                    spec.provider,
+                    spec.level,
                     Some(file_path),
-                    Some(dir.to_path_buf()),
+                    Some(spec.anchor_dir.to_path_buf()),
                     warnings,
                 ) {
-                    if seen_names.insert(rule.name.clone()) {
-                        rules.push(rule);
+                    ParsedRuleOutcome::Active(rule) => {
+                        if seen_names.insert(rule.name.clone()) {
+                            rules.push(*rule);
+                        }
                     }
+                    ParsedRuleOutcome::Disabled => {
+                        // Record disabled higher-priority rules so lower-priority and bundled
+                        // defaults with the same name are suppressed.
+                        seen_names.insert(rule_name.to_owned());
+                    }
+                    ParsedRuleOutcome::Empty => {}
                 }
             }
         }
     }
 }
 
+enum StickyRuleLoad {
+    Missing,
+    Disabled,
+    Active(Box<Rule>),
+}
+
 fn load_sticky_rules_file(
-    parent_dir: &Path,
+    anchor_dir: &Path,
+    rel_file: &str,
     rule_name: &str,
     level: DiscoveryLevel,
     max_file_bytes: usize,
     warnings: &mut Vec<String>,
-) -> Option<Rule> {
-    let file_path = parent_dir.join("RULES.md");
-    match read_confined_file_in_dir(parent_dir, "RULES.md", max_file_bytes) {
-        SafeTextRead::Missing => None,
+) -> StickyRuleLoad {
+    let file_path = join_fs_rel(anchor_dir, rel_file);
+    match read_confined_file_in_dir(anchor_dir, rel_file, max_file_bytes) {
+        SafeTextRead::Missing => StickyRuleLoad::Missing,
         SafeTextRead::Blocked { reason } => {
             warnings.push(format!(
                 "blocked sticky RULES.md `{}`: {reason}",
                 file_path.display()
             ));
-            None
+            StickyRuleLoad::Missing
         }
         SafeTextRead::Loaded { content, truncated } => {
             if truncated {
@@ -541,22 +636,27 @@ fn load_sticky_rules_file(
                     file_path.display()
                 ));
             }
-            let mut rule = parse_rule_markdown(
+            match parse_rule_markdown_outcome(
                 rule_name,
                 &content,
                 RuleProvider::Native,
                 level,
                 Some(file_path),
-                Some(parent_dir.to_path_buf()),
+                Some(anchor_dir.to_path_buf()),
                 warnings,
-            )?;
-            rule.always_apply = true;
-            Some(rule)
+            ) {
+                ParsedRuleOutcome::Active(mut rule) => {
+                    rule.always_apply = true;
+                    StickyRuleLoad::Active(rule)
+                }
+                ParsedRuleOutcome::Disabled => StickyRuleLoad::Disabled,
+                ParsedRuleOutcome::Empty => StickyRuleLoad::Missing,
+            }
         }
     }
 }
 
-pub(crate) fn is_valid_rule_name(name: &str) -> bool {
+fn is_valid_rule_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.contains('/')

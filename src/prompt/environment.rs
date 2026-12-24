@@ -5,11 +5,13 @@
 //! determinism and cache stability.
 
 use std::{
-    fs,
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     thread,
 };
 
+use oms_platform_fs_safe::validate_relative_path;
 use serde::{Deserialize, Serialize};
 
 /// cgroup v1 reports "unlimited" as a page-counter value at or above `2^60`.
@@ -182,6 +184,9 @@ pub fn read_cgroup_limits_from_root(root: &Path) -> CgroupLimits {
             continue;
         }
 
+        if !is_safe_cgroup_component(controllers) {
+            continue;
+        }
         let names: Vec<&str> = controllers.split(',').collect();
         if names.contains(&"memory") {
             let v1_root = resolve_v1_mount(&mount, controllers, "memory");
@@ -267,13 +272,24 @@ pub fn format_millicores(millicores: u64) -> String {
     }
 }
 
+fn is_safe_cgroup_component(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains('\0')
+        && !raw.contains("..")
+        && raw != "."
+        && matches!(validate_relative_path(raw), Ok(components) if components.len() == 1)
+}
+
 fn resolve_v1_mount(mount: &Path, controllers: &str, name: &str) -> PathBuf {
-    let joint = mount.join(controllers);
-    if joint.is_dir() {
-        joint
-    } else {
-        mount.join(name)
+    if is_safe_cgroup_component(controllers) {
+        let joint = mount.join(controllers);
+        if joint.is_dir() {
+            return joint;
+        }
     }
+    mount.join(name)
 }
 
 fn cgroup_ancestry(mount: &Path, cgroup_path: &str) -> Vec<PathBuf> {
@@ -284,7 +300,8 @@ fn cgroup_ancestry(mount: &Path, cgroup_path: &str) -> Vec<PathBuf> {
             ".." => {
                 segments.pop();
             }
-            normal => segments.push(normal),
+            normal if is_safe_cgroup_component(normal) => segments.push(normal),
+            _ => return Vec::new(),
         }
     }
 
@@ -369,7 +386,9 @@ pub fn parse_linux_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
 }
 
 fn read_bounded_sysfs_text(path: &Path) -> Option<String> {
-    let raw = fs::read(path).ok()?;
-    let slice = raw.get(..raw.len().min(MAX_SYSFS_READ_BYTES))?;
-    String::from_utf8(slice.to_vec()).ok()
+    let file = File::open(path).ok()?;
+    let limit = u64::try_from(MAX_SYSFS_READ_BYTES).unwrap_or(16 * 1024);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    String::from_utf8(bytes).ok()
 }

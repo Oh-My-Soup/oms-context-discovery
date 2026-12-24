@@ -12,14 +12,14 @@ use crate::{
     },
 };
 
-pub(crate) fn format_tools_inventory(tools: &[String]) -> Option<String> {
+pub(super) fn format_tools_inventory(tools: &[String]) -> Option<String> {
     if tools.is_empty() {
         return None;
     }
     Some(format!("# Tool Inventory\n{}", tools.join(", ")))
 }
 
-pub(crate) fn render_static_prefix(
+pub(super) fn render_static_prefix(
     block0: &Block0Kind,
     personality: Option<&str>,
     skills_section: Option<&str>,
@@ -121,7 +121,7 @@ fn render_prompt_template(
     out.trim().to_owned()
 }
 
-pub(crate) fn render_dynamic_project_context(
+pub(super) fn render_dynamic_project_context(
     environment: &EnvironmentFacts,
     model: Option<&str>,
     context_files: &[ContextFile],
@@ -214,7 +214,7 @@ pub(crate) fn render_dynamic_project_context(
     rendered
 }
 
-pub(crate) fn build_placed_messages(
+pub(super) fn build_placed_messages(
     placement: SystemPromptPlacement,
     static_prefix: &str,
     dynamic_project_context: Option<&str>,

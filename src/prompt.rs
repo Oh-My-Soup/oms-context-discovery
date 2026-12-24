@@ -13,7 +13,7 @@
 pub mod environment;
 pub mod overrides;
 pub mod personalities;
-pub mod render;
+mod render;
 pub mod workspace_tree;
 
 use std::{collections::BTreeSet, path::PathBuf};
@@ -556,33 +556,41 @@ fn load_all_workspace_contexts(
     let mut extra_roots_display = Vec::new();
 
     for root in additional_roots {
-        let root_key = canonical_dedupe_key(root);
+        // Validate every additional workspace root BEFORE displaying or discovering from it so
+        // invalid, nonexistent, non-directory, or symlinked roots never leak into
+        // `<workspace-roots>` (CS-48).
+        let extra_ctx = match ctx.for_additional_root(root) {
+            Ok(valid) => valid,
+            Err(error) => {
+                warnings.push(format!(
+                    "ignoring invalid additional workspace root `{}`: {error}",
+                    root.display()
+                ));
+                continue;
+            }
+        };
+        let root_key = canonical_dedupe_key(&extra_ctx.cwd);
         if !seen_roots.insert(root_key) {
             continue;
         }
-        extra_roots_display.push(forward_slash_display(root));
+        let display_root = forward_slash_display(&extra_ctx.cwd);
+        extra_roots_display.push(display_root.clone());
 
         if no_context_files {
             continue;
         }
 
-        match ctx.for_additional_root(root) {
-            Ok(extra_ctx) => match discover_project_context(&extra_ctx, context_config) {
-                Ok(extra_discovered) => {
-                    all_files.extend(extra_discovered.files);
-                    for nested in extra_discovered.nested_agents_md {
-                        all_nested.insert(format!("{}/{nested}", forward_slash_display(root)));
-                    }
-                    warnings.extend(extra_discovered.warnings);
+        match discover_project_context(&extra_ctx, context_config) {
+            Ok(extra_discovered) => {
+                all_files.extend(extra_discovered.files);
+                for nested in extra_discovered.nested_agents_md {
+                    all_nested.insert(format!("{display_root}/{nested}"));
                 }
-                Err(error) => warnings.push(format!(
-                    "failed discovering context for additional workspace root `{}`: {error}",
-                    root.display()
-                )),
-            },
+                warnings.extend(extra_discovered.warnings);
+            }
             Err(error) => warnings.push(format!(
-                "ignoring invalid additional workspace root `{}`: {error}",
-                root.display()
+                "failed discovering context for additional workspace root `{}`: {error}",
+                extra_ctx.cwd.display()
             )),
         }
     }

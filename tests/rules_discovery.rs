@@ -5,9 +5,9 @@ use std::fs;
 
 use oms_context_discovery::{
     BUILTIN_RULE_SOURCES, BucketRulesOptions, ContextDiscoveryError, DiscoveryContext,
-    DiscoveryContextOptions, RuleDiscoveryConfig, RuleInterruptMode, RuleProvider, RuleRepeatMode,
-    bucket_rules, discover_rules, format_domain_rules_section, format_generic_rules_section,
-    resolve_rule_uri,
+    DiscoveryContextOptions, DiscoveryLevel, Rule, RuleDiscoveryConfig, RuleInterruptMode,
+    RuleProvider, RuleRepeatMode, bucket_rules, discover_rules, format_domain_rules_section,
+    format_generic_rules_section, parse_rule_markdown, resolve_rule_uri,
 };
 use regex::RegexBuilder;
 use tempfile::TempDir;
@@ -17,6 +17,17 @@ fn write_file(path: &std::path::Path, content: &str) {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
     fs::write(path, content).expect("write fixture file");
+}
+
+fn isolated_options(sandbox: &TempDir) -> DiscoveryContextOptions {
+    let home = sandbox.path().join("isolated-home");
+    let agent_dir = home.join(".oms").join("agent");
+    DiscoveryContextOptions {
+        home_dir: Some(home),
+        agent_dir: Some(agent_dir),
+        extra_ceilings: vec![sandbox.path().to_path_buf()],
+        ..DiscoveryContextOptions::default()
+    }
 }
 
 #[test]
@@ -150,14 +161,7 @@ fn bucket_rules_separates_buckets_filters_agents_and_deduplicates_against_agents
         "---\ncondition: \"[unclosed\"\n---\nBroken regex should warn and not panic.",
     );
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
 
     let discovered = discover_rules(&ctx, &RuleDiscoveryConfig::default());
 
@@ -286,14 +290,9 @@ fn bundled_default_rules_cover_rust_ts_go_security_and_all_regexes_compile() {
     assert!(has_rust && has_ts && has_go && has_sec);
 
     let sandbox = TempDir::new().expect("tempdir");
-    let ctx = DiscoveryContext::with_options(
-        sandbox.path(),
-        DiscoveryContextOptions {
-            include_temp_ceilings: Some(false),
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
 
     let discovered = discover_rules(&ctx, &RuleDiscoveryConfig::default());
     assert_eq!(discovered.rules.len(), BUILTIN_RULE_SOURCES.len());
@@ -307,7 +306,12 @@ fn bundled_default_rules_cover_rust_ts_go_security_and_all_regexes_compile() {
         }
     }
 
-    let buckets = bucket_rules(&discovered.rules, &BucketRulesOptions::enabled_defaults());
+    assert!(BucketRulesOptions::default().include_builtin_rules);
+    assert_eq!(
+        BucketRulesOptions::default(),
+        BucketRulesOptions::enabled_defaults()
+    );
+    let buckets = bucket_rules(&discovered.rules, &BucketRulesOptions::default());
     assert_eq!(buckets.warnings, Vec::<String>::new());
     assert!(buckets.ttsr_rules.len() >= 18);
     assert!(buckets.domain_rules.len() >= 2);
@@ -324,14 +328,7 @@ fn rule_uri_resolver_enforces_confinement_and_rejects_traversal() {
         "---\ndescription: API style guide\n---\nUse snake_case JSON fields.",
     );
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
 
     let discovered = discover_rules(&ctx, &RuleDiscoveryConfig::default());
 
@@ -378,14 +375,7 @@ fn rule_uri_resolver_rejects_rule_file_replaced_with_escaping_symlink() {
     let outside = sandbox.path().join("outside.txt");
     write_file(&outside, "OUTSIDE_SECRET");
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
 
     let discovered = discover_rules(&ctx, &RuleDiscoveryConfig::default());
 
@@ -399,4 +389,190 @@ fn rule_uri_resolver_rejects_rule_file_replaced_with_escaping_symlink() {
         err,
         ContextDiscoveryError::PathConfinementViolation { .. }
     ));
+}
+
+#[test]
+fn disabled_project_and_user_rules_suppress_bundled_defaults() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let home = sandbox.path().join("home");
+    let agent_dir = home.join(".oms").join("agent");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    // Disabled project rule with empty body must suppress bundled `rs-box-leak`.
+    write_file(
+        &repo.join(".oms/rules/rs-box-leak.md"),
+        "---\nenabled: false\n---\n",
+    );
+    // Disabled user rule with body must suppress bundled `sec-path-confinement`.
+    write_file(
+        &agent_dir.join("rules/sec-path-confinement.md"),
+        "---\nenabled: false\n---\nDisabled in user config.",
+    );
+
+    let ctx = DiscoveryContext::with_options(
+        &repo,
+        DiscoveryContextOptions {
+            home_dir: Some(home),
+            agent_dir: Some(agent_dir),
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("ctx");
+
+    let discovered = discover_rules(&ctx, &RuleDiscoveryConfig::default());
+    assert!(
+        !discovered
+            .rules
+            .iter()
+            .any(|rule| rule.name == "rs-box-leak"),
+        "disabled project rule must suppress bundled rs-box-leak"
+    );
+    assert!(
+        !discovered
+            .rules
+            .iter()
+            .any(|rule| rule.name == "sec-path-confinement"),
+        "disabled user rule must suppress bundled sec-path-confinement"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn intermediate_symlinked_config_dirs_are_blocked_in_rules_discovery() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let outside_oms = sandbox.path().join("outside-oms");
+    let outside_agents = sandbox.path().join("outside-agents");
+    write_file(
+        &outside_oms.join("rules/ext-oms-rule.md"),
+        "---\ndescription: External OMS rule\n---\nExternal OMS body.",
+    );
+    write_file(&outside_oms.join("RULES.md"), "External sticky RULES body.");
+    write_file(
+        &outside_agents.join("rules/ext-agents-rule.md"),
+        "---\ndescription: External agents rule\n---\nExternal agents body.",
+    );
+
+    symlink(&outside_oms, repo.join(".oms")).expect("symlink .oms");
+    symlink(&outside_agents, repo.join(".agents")).expect("symlink .agents");
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let discovered = discover_rules(&ctx, &RuleDiscoveryConfig::default());
+
+    for forbidden in ["ext-oms-rule", "ext-agents-rule", "RULES@project"] {
+        assert!(
+            !discovered.rules.iter().any(|rule| rule.name == forbidden),
+            "symlinked intermediate config dir must not load `{forbidden}`"
+        );
+    }
+    assert!(
+        discovered
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("blocked rules directory")),
+        "expected blocked rules directory warnings, got: {:?}",
+        discovered.warnings
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rule_uri_resolver_rejects_intra_dir_symlink_directory_fifo_and_accepts_non_canonical_root() {
+    use std::{os::unix::fs::symlink, process::Command};
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let sibling = repo.join(".oms/rules/sibling.md");
+    let intra_link_rule = repo.join(".oms/rules/intra-link.md");
+    let dir_rule = repo.join(".oms/rules/dir-swapped.md");
+    let fifo_rule = repo.join(".oms/rules/fifo-swapped.md");
+
+    write_file(&sibling, "---\ndescription: Sibling\n---\nSibling body.");
+    write_file(
+        &intra_link_rule,
+        "---\ndescription: Intra link\n---\nOriginal body.",
+    );
+    write_file(
+        &dir_rule,
+        "---\ndescription: Dir swap\n---\nOriginal dir body.",
+    );
+    write_file(
+        &fifo_rule,
+        "---\ndescription: Fifo swap\n---\nOriginal fifo body.",
+    );
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let discovered = discover_rules(&ctx, &RuleDiscoveryConfig::default());
+
+    // 1. Replace rule file with intra-directory symlink.
+    fs::remove_file(&intra_link_rule).expect("remove intra_link_rule");
+    symlink(&sibling, &intra_link_rule).expect("create intra-directory symlink");
+    let err_intra = resolve_rule_uri("rule://intra-link", &discovered.rules)
+        .expect_err("must reject intra-directory symlink");
+    assert!(matches!(
+        err_intra,
+        ContextDiscoveryError::PathConfinementViolation { .. }
+    ));
+
+    // 2. Replace rule file with a directory.
+    fs::remove_file(&dir_rule).expect("remove dir_rule");
+    fs::create_dir(&dir_rule).expect("replace with directory");
+    let err_dir = resolve_rule_uri("rule://dir-swapped", &discovered.rules)
+        .expect_err("must reject directory at rule path");
+    assert!(matches!(
+        err_dir,
+        ContextDiscoveryError::PathConfinementViolation { .. }
+    ));
+
+    // 3. Replace rule file with a FIFO (must fail closed immediately without blocking).
+    fs::remove_file(&fifo_rule).expect("remove fifo_rule");
+    if Command::new("mkfifo")
+        .arg(&fifo_rule)
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        let err_fifo = resolve_rule_uri("rule://fifo-swapped", &discovered.rules)
+            .expect_err("must reject FIFO at rule path without blocking");
+        assert!(matches!(
+            err_fifo,
+            ContextDiscoveryError::PathConfinementViolation { .. }
+        ));
+    }
+
+    // 4. Non-canonical root_dir (simulating macOS `/var` -> `/private/var` parent alias) must
+    // still accept legitimate regular rule files beneath that root.
+    let real_parent = sandbox.path().join("real-parent");
+    let real_agent = real_parent.join("agent");
+    fs::create_dir_all(real_agent.join("rules")).expect("create real agent rules");
+    let alias_parent = sandbox.path().join("alias-parent");
+    symlink(&real_parent, &alias_parent).expect("create parent symlink alias");
+
+    let non_canon_root = alias_parent.join("agent");
+    let non_canon_source = non_canon_root.join("rules").join("user-rule.md");
+    let raw_rule = "---\ndescription: User rule\n---\nLegitimate user rule body.";
+    write_file(&non_canon_source, raw_rule);
+
+    let mut warnings = Vec::new();
+    let user_rule: Rule = parse_rule_markdown(
+        "user-rule",
+        raw_rule,
+        RuleProvider::Native,
+        DiscoveryLevel::User,
+        Some(non_canon_source),
+        Some(non_canon_root),
+        &mut warnings,
+    )
+    .expect("parse user rule");
+
+    let resolved = resolve_rule_uri("rule://user-rule", &[user_rule])
+        .expect("must resolve legitimate user rule under non-canonical parent");
+    assert_eq!(resolved.content, "Legitimate user rule body.");
 }

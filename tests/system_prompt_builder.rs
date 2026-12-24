@@ -22,6 +22,17 @@ fn write_file(path: &std::path::Path, content: &str) {
     fs::write(path, content).expect("write fixture file");
 }
 
+fn isolated_options(sandbox: &TempDir) -> DiscoveryContextOptions {
+    let home = sandbox.path().join("isolated-home");
+    let agent_dir = home.join(".oms").join("agent");
+    DiscoveryContextOptions {
+        home_dir: Some(home),
+        agent_dir: Some(agent_dir),
+        extra_ceilings: vec![sandbox.path().to_path_buf()],
+        ..DiscoveryContextOptions::default()
+    }
+}
+
 fn fixed_env() -> EnvironmentFacts {
     EnvironmentFacts {
         os: "linux 6.12.0".to_owned(),
@@ -445,14 +456,8 @@ fn bounded_workspace_tree_multi_root_and_synthetic_first_turn_user_placement() {
     assert_eq!(format_unix_secs_utc(0), "1970-01-01 00:00");
     assert_eq!(format_unix_secs_utc(1_700_000_000), "2023-11-14 22:13");
 
-    let ctx = DiscoveryContext::with_options(
-        &repo_primary,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx =
+        DiscoveryContext::with_options(&repo_primary, isolated_options(&sandbox)).expect("ctx");
 
     // Synthetic first-turn user-message placement fallback + multi-root + workspace tree.
     let built = SystemPromptBuilder::new(ctx.clone())
@@ -534,14 +539,7 @@ fn cli_file_overrides_and_subagent_exclude_agents_md_work_end_to_end() {
     write_file(&cli_tpl, "CLI_TEMPLATE_HEADER\n{{personality}}");
     write_file(&cli_append, "APPEND_TOP @imported-append.md");
 
-    let ctx = DiscoveryContext::with_options(
-        &repo,
-        DiscoveryContextOptions {
-            extra_ceilings: vec![sandbox.path().to_path_buf()],
-            ..DiscoveryContextOptions::default()
-        },
-    )
-    .expect("ctx");
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
 
     let built = SystemPromptBuilder::new(ctx)
         .with_environment_facts(fixed_env())
@@ -570,4 +568,163 @@ fn cli_file_overrides_and_subagent_exclude_agents_md_work_end_to_end() {
     assert!(!dynamic.contains("TOP_LEVEL_AGENTS_ONLY"));
     assert!(dynamic.contains("CLAUDE_KEPT_FOR_SUBAGENT"));
     assert!(dynamic.contains("APPEND_TOP IMPORTED_APPEND_LINE"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_append_file_via_non_canonical_parent_expands_workspace_at_imports() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let real_parent = sandbox.path().join("real-parent");
+    let real_repo = real_parent.join("repo");
+    fs::create_dir_all(real_repo.join(".git")).expect("git");
+
+    let alias_parent = sandbox.path().join("alias-parent");
+    symlink(&real_parent, &alias_parent).expect("create parent alias symlink");
+
+    write_file(&real_repo.join("imported.md"), "NON_CANON_IMPORT_EXPANDED");
+    write_file(
+        &real_repo.join("custom-append.md"),
+        "HEADER @imported.md FOOTER",
+    );
+    let outside_append = sandbox.path().join("outside-append.md");
+    write_file(&outside_append, "OUTSIDE @imported.md");
+
+    let ctx = DiscoveryContext::with_options(&real_repo, isolated_options(&sandbox)).expect("ctx");
+
+    // Passing the append file via a non-canonical parent path (like `/var/folders/...` on macOS
+    // or 8.3 short paths on Windows) must still recognize workspace containment and expand imports.
+    let non_canon_append = alias_parent.join("repo").join("custom-append.md");
+    let built = SystemPromptBuilder::new(ctx.clone())
+        .with_environment_facts(fixed_env())
+        .with_cli_overrides(CliPromptOverrides {
+            append_system_prompt: Some(OverrideContent::LiteralFile(non_canon_append)),
+            ..CliPromptOverrides::default()
+        })
+        .build()
+        .expect("build with non-canonical append path");
+    let dynamic = built.dynamic_project_context.as_deref().expect("dynamic");
+    assert!(
+        dynamic.contains("HEADER NON_CANON_IMPORT_EXPANDED FOOTER"),
+        "expected @import expansion for non-canonical in-workspace path, got: {dynamic}"
+    );
+
+    // Passing an append file outside the workspace must NOT expand workspace @imports.
+    let built_outside = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_cli_overrides(CliPromptOverrides {
+            append_system_prompt: Some(OverrideContent::LiteralFile(outside_append)),
+            ..CliPromptOverrides::default()
+        })
+        .build()
+        .expect("build with outside append path");
+    let outside_dynamic = built_outside
+        .dynamic_project_context
+        .as_deref()
+        .expect("outside dynamic");
+    assert!(outside_dynamic.contains("OUTSIDE @imported.md"));
+    assert!(!outside_dynamic.contains("NON_CANON_IMPORT_EXPANDED"));
+}
+
+#[test]
+fn cgroup_parser_rejects_traversal_controllers_and_reads_bounded_sysfs() {
+    let fixture = TempDir::new().expect("fixture");
+    // Place rogue limit files outside `sys/fs/cgroup` and point crafted controller strings at them.
+    write_file(
+        &fixture
+            .path()
+            .join("sys/fs/rogue,memory/memory.limit_in_bytes"),
+        "1048576\n",
+    );
+    write_file(
+        &fixture.path().join("proc/self/cgroup"),
+        "2:../rogue,memory:/\n3:/etc/passwd,cpu:/\n4:cpu\\evil,cpu:/\n",
+    );
+    let limits = read_cgroup_limits_from_root(fixture.path());
+    assert_eq!(limits.memory_bytes, None);
+    assert_eq!(limits.cpu_millicores, None);
+
+    // Oversized `/proc/self/cgroup` beyond the 16 KiB bound must be truncated before allocating
+    // unbounded memory so lines placed past 16 KiB are never read.
+    let bounded_root = TempDir::new().expect("bounded root");
+    let mut padded = "#".repeat(20 * 1024);
+    padded.push_str("\n0::/kubepods\n");
+    write_file(&bounded_root.path().join("proc/self/cgroup"), &padded);
+    write_file(
+        &bounded_root
+            .path()
+            .join("sys/fs/cgroup/kubepods/memory.max"),
+        "2147483648\n",
+    );
+    let bounded_limits = read_cgroup_limits_from_root(bounded_root.path());
+    assert_eq!(bounded_limits.memory_bytes, None);
+}
+
+#[test]
+fn invalid_nonexistent_and_symlinked_additional_workspace_roots_do_not_leak() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let primary = sandbox.path().join("primary");
+    let valid_extra = sandbox.path().join("valid-extra");
+    let not_a_dir = sandbox.path().join("plain-file.txt");
+    fs::create_dir_all(primary.join(".git")).expect("git primary");
+    fs::create_dir_all(valid_extra.join(".git")).expect("git extra");
+    write_file(&not_a_dir, "file content");
+
+    let nonexistent = sandbox.path().join("does-not-exist");
+    let relative = std::path::PathBuf::from("relative/root");
+
+    let mut bad_roots = vec![relative, nonexistent.clone(), not_a_dir.clone()];
+
+    #[cfg(unix)]
+    let symlink_root = {
+        use std::os::unix::fs::symlink;
+        let target = sandbox.path().join("symlink-target");
+        fs::create_dir_all(&target).expect("create target");
+        let link = sandbox.path().join("symlink-root");
+        symlink(&target, &link).expect("create symlink root");
+        bad_roots.push(link.clone());
+        link
+    };
+
+    let ctx = DiscoveryContext::with_options(&primary, isolated_options(&sandbox)).expect("ctx");
+
+    for no_context_files in [false, true] {
+        let built = SystemPromptBuilder::new(ctx.clone())
+            .with_environment_facts(fixed_env())
+            .with_no_context_files(no_context_files)
+            .with_additional_workspace_roots(bad_roots.clone())
+            .build()
+            .expect("build with invalid roots");
+
+        let dynamic = built.dynamic_project_context.as_deref().expect("dynamic");
+        assert!(
+            !dynamic.contains("<workspace-roots>"),
+            "invalid roots must not leak into <workspace-roots> (no_context_files={no_context_files}): {dynamic}"
+        );
+        assert!(
+            built.warnings.len() >= bad_roots.len(),
+            "expected warnings for every rejected root, got: {:?}",
+            built.warnings
+        );
+        #[cfg(unix)]
+        assert!(!dynamic.contains(&symlink_root.to_string_lossy().into_owned()));
+    }
+
+    // Valid additional root is canonicalized before display (CS-48).
+    let canonical_extra = oms_platform_user::canonicalize(&valid_extra)
+        .expect("canonicalize valid_extra")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let built_valid = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_additional_workspace_roots(vec![valid_extra])
+        .build()
+        .expect("build with valid extra root");
+    let dynamic_valid = built_valid
+        .dynamic_project_context
+        .as_deref()
+        .expect("dynamic valid");
+    assert!(dynamic_valid.contains("<workspace-roots>"));
+    assert!(dynamic_valid.contains(&canonical_extra));
 }
