@@ -4,11 +4,12 @@
 use std::fs;
 
 use oms_context_discovery::{
-    BUILTIN_RULE_SOURCES, BucketRulesOptions, ContextDiscoveryError, DiscoveryContext,
-    DiscoveryContextOptions, DiscoveryLevel, Rule, RuleDiscoveryConfig, RuleInterruptMode,
-    RuleProvider, RuleRepeatMode, bucket_rules, discover_rules, format_domain_rules_section,
-    format_generic_rules_section, parse_rule_markdown, resolve_rule_uri,
+    BUILTIN_RULE_SOURCES, BucketRulesOptions, DiscoveryContext, DiscoveryContextOptions,
+    RuleDiscoveryConfig, RuleInterruptMode, RuleProvider, RuleRepeatMode, bucket_rules,
+    discover_rules, format_domain_rules_section, format_generic_rules_section, resolve_rule_uri,
 };
+#[cfg(unix)]
+use oms_context_discovery::{ContextDiscoveryError, DiscoveryLevel, Rule, parse_rule_markdown};
 use regex::RegexBuilder;
 use tempfile::TempDir;
 

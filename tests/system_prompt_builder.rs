@@ -674,18 +674,17 @@ fn invalid_nonexistent_and_symlinked_additional_workspace_roots_do_not_leak() {
     let nonexistent = sandbox.path().join("does-not-exist");
     let relative = std::path::PathBuf::from("relative/root");
 
-    let mut bad_roots = vec![relative, nonexistent.clone(), not_a_dir.clone()];
-
     #[cfg(unix)]
-    let symlink_root = {
+    let (bad_roots, symlink_root) = {
         use std::os::unix::fs::symlink;
         let target = sandbox.path().join("symlink-target");
         fs::create_dir_all(&target).expect("create target");
         let link = sandbox.path().join("symlink-root");
         symlink(&target, &link).expect("create symlink root");
-        bad_roots.push(link.clone());
-        link
+        (vec![relative, nonexistent, not_a_dir, link.clone()], link)
     };
+    #[cfg(not(unix))]
+    let bad_roots = vec![relative, nonexistent, not_a_dir];
 
     let ctx = DiscoveryContext::with_options(&primary, isolated_options(&sandbox)).expect("ctx");
 

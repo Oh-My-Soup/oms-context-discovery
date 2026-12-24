@@ -3,10 +3,12 @@
 
 use std::{collections::BTreeSet, fs};
 
+#[cfg(unix)]
+use oms_context_discovery::{ContextDiscoveryError, Skill};
 use oms_context_discovery::{
-    ContextDiscoveryError, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryContextOptions,
-    Skill, SkillDiscoveryConfig, SkillProvider, SlashCommandDiscoveryConfig, SlashCommandProvider,
-    discover_skills, discover_slash_commands, expand_skill_invocation, expand_slash_command,
+    DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryContextOptions, SkillDiscoveryConfig,
+    SkillProvider, SlashCommandDiscoveryConfig, SlashCommandProvider, discover_skills,
+    discover_slash_commands, expand_skill_invocation, expand_slash_command,
     filter_skills_by_allowlist, format_skills_prompt_section, parse_command_args,
     parse_skill_invocation, render_slash_command, resolve_skill_uri,
 };
