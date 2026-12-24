@@ -1,0 +1,553 @@
+//! Integration tests for `[P0-10]` Project Context File Discovery and Recursive `@import`.
+
+use std::fs;
+
+use oms_context_discovery::{
+    AtImportConfig, AtImportWarning, ContextDiscoveryConfig, ContextDiscoveryError,
+    ContextSourceKind, DiscoveryContext, DiscoveryContextOptions, discover_project_context,
+    expand_at_imports,
+};
+use tempfile::TempDir;
+
+fn write_file(path: &std::path::Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write fixture file");
+}
+
+#[test]
+fn walk_up_stops_strictly_at_git_directory_root() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let home = sandbox.path().join("home");
+    let workspace_parent = home.join("workspace");
+    let repo = workspace_parent.join("repo");
+    let nested = repo.join("crates").join("app");
+
+    fs::create_dir_all(repo.join(".git")).expect("create .git dir");
+    fs::create_dir_all(&nested).expect("create nested dir");
+
+    write_file(&home.join("AGENTS.md"), "HOME_LEAK_MUST_NOT_LOAD");
+    write_file(
+        &workspace_parent.join("AGENTS.md"),
+        "ABOVE_REPO_MUST_NOT_LOAD",
+    );
+    write_file(&repo.join("AGENTS.md"), "REPO_ROOT_AGENTS");
+    write_file(&nested.join("AGENTS.md"), "NESTED_APP_AGENTS");
+
+    let ctx = DiscoveryContext::with_options(
+        &nested,
+        DiscoveryContextOptions {
+            home_dir: Some(home),
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("build discovery context");
+
+    assert_eq!(
+        ctx.repo_root.as_deref(),
+        Some(repo.canonicalize().expect("canon").as_path())
+    );
+
+    let discovered = discover_project_context(&ctx, &ContextDiscoveryConfig::default())
+        .expect("discover context");
+    let combined: String = discovered
+        .files
+        .iter()
+        .map(|file| file.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(combined.contains("REPO_ROOT_AGENTS"));
+    assert!(combined.contains("NESTED_APP_AGENTS"));
+    assert!(!combined.contains("ABOVE_REPO_MUST_NOT_LOAD"));
+    assert!(!combined.contains("HOME_LEAK_MUST_NOT_LOAD"));
+
+    // Farthest ancestor (repo root, depth 2) appears before cwd (depth 0).
+    assert_eq!(discovered.files.len(), 2);
+    assert_eq!(discovered.files[0].content.trim(), "REPO_ROOT_AGENTS");
+    assert_eq!(discovered.files[1].content.trim(), "NESTED_APP_AGENTS");
+}
+
+#[test]
+fn walk_up_stops_strictly_at_git_worktree_file_and_jj_root() {
+    let sandbox = TempDir::new().expect("tempdir");
+
+    // Git worktree `.git` regular file case.
+    let wt_parent = sandbox.path().join("wt_parent");
+    let wt_repo = wt_parent.join("worktree");
+    let wt_sub = wt_repo.join("src");
+    fs::create_dir_all(&wt_sub).expect("create worktree sub");
+    write_file(&wt_parent.join("AGENTS.md"), "ABOVE_WORKTREE_FORBIDDEN");
+    write_file(&wt_repo.join(".git"), "gitdir: /some/real/git/dir\n");
+    write_file(&wt_repo.join("AGENTS.md"), "WORKTREE_ROOT_CONTEXT");
+
+    let wt_ctx = DiscoveryContext::with_options(
+        &wt_sub,
+        DiscoveryContextOptions {
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("worktree ctx");
+    let wt_found =
+        discover_project_context(&wt_ctx, &ContextDiscoveryConfig::default()).expect("discover");
+    assert_eq!(wt_found.files.len(), 1);
+    assert_eq!(wt_found.files[0].content.trim(), "WORKTREE_ROOT_CONTEXT");
+
+    // Jujutsu `.jj` directory case.
+    let jj_parent = sandbox.path().join("jj_parent");
+    let jj_repo = jj_parent.join("jj-repo");
+    let jj_sub = jj_repo.join("pkg");
+    fs::create_dir_all(jj_repo.join(".jj")).expect("create .jj");
+    fs::create_dir_all(&jj_sub).expect("create jj sub");
+    write_file(&jj_parent.join("AGENTS.md"), "ABOVE_JJ_FORBIDDEN");
+    write_file(&jj_repo.join("AGENTS.md"), "JJ_ROOT_CONTEXT");
+
+    let jj_ctx = DiscoveryContext::with_options(
+        &jj_sub,
+        DiscoveryContextOptions {
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("jj ctx");
+    let jj_found =
+        discover_project_context(&jj_ctx, &ContextDiscoveryConfig::default()).expect("discover");
+    assert_eq!(jj_found.files.len(), 1);
+    assert_eq!(jj_found.files[0].content.trim(), "JJ_ROOT_CONTEXT");
+}
+
+#[test]
+fn walk_up_without_vcs_root_never_escapes_into_home_or_temp_ceiling() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let synthetic_home = sandbox.path().join("synthetic_home");
+    let scratch = synthetic_home.join("scratch").join("deep");
+    fs::create_dir_all(&scratch).expect("create scratch");
+
+    write_file(&synthetic_home.join("AGENTS.md"), "HOME_AGENTS_FORBIDDEN");
+    write_file(
+        &synthetic_home.join(".oms").join("AGENTS.md"),
+        "HOME_OMS_FORBIDDEN",
+    );
+    write_file(&scratch.join("CLAUDE.md"), "SCRATCH_LOCAL_CLAUDE");
+
+    let ctx = DiscoveryContext::with_options(
+        &scratch,
+        DiscoveryContextOptions {
+            home_dir: Some(synthetic_home.clone()),
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("scratch ctx");
+
+    assert!(ctx.repo_root.is_none());
+    let discovered =
+        discover_project_context(&ctx, &ContextDiscoveryConfig::default()).expect("discover");
+    assert_eq!(discovered.files.len(), 1);
+    assert_eq!(discovered.files[0].content.trim(), "SCRATCH_LOCAL_CLAUDE");
+
+    // When cwd IS home itself, zero project context files are loaded.
+    let home_ctx = DiscoveryContext::with_options(
+        &synthetic_home,
+        DiscoveryContextOptions {
+            home_dir: Some(synthetic_home.clone()),
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("home ctx");
+    let home_found =
+        discover_project_context(&home_ctx, &ContextDiscoveryConfig::default()).expect("discover");
+    assert_eq!(home_found.files.len(), 0);
+}
+
+#[test]
+fn discovers_builtin_config_dirs_additive_extra_files_and_nested_agents_md() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    write_file(&repo.join("AGENTS.md"), "Root AGENTS policy.");
+    write_file(&repo.join("CLAUDE.md"), "Root CLAUDE policy.");
+    write_file(&repo.join(".oms").join("AGENTS.md"), "OMS config policy.");
+    write_file(
+        &repo.join(".claude").join("CLAUDE.md"),
+        "Claude config policy.",
+    );
+    write_file(
+        &repo.join(".agents").join("AGENTS.md"),
+        "Agents config policy.",
+    );
+    write_file(&repo.join("AGENTS.local.md"), "Local additive override.");
+    write_file(&repo.join(".gitignore"), "ignored_dir/\n");
+    write_file(
+        &repo.join("packages").join("api").join("AGENTS.md"),
+        "API subpackage instructions",
+    );
+    write_file(
+        &repo.join("packages").join("web").join("AGENTS.md"),
+        "Web subpackage instructions",
+    );
+    write_file(
+        &repo.join("ignored_dir").join("AGENTS.md"),
+        "Ignored subpackage instructions",
+    );
+
+    let ctx = DiscoveryContext::with_options(
+        &repo,
+        DiscoveryContextOptions {
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("repo ctx");
+
+    let config = ContextDiscoveryConfig {
+        extra_files: vec!["AGENTS.local.md".to_owned()],
+        ..ContextDiscoveryConfig::default()
+    };
+    let discovered = discover_project_context(&ctx, &config).expect("discover context");
+
+    assert_eq!(discovered.files.len(), 6);
+    assert!(
+        discovered
+            .files
+            .iter()
+            .any(|file| file.source_kind == ContextSourceKind::ExtraContextFile && file.additive)
+    );
+    assert_eq!(
+        discovered.nested_agents_md,
+        vec![
+            "packages/api/AGENTS.md".to_owned(),
+            "packages/web/AGENTS.md".to_owned(),
+        ]
+    );
+
+    // Invalid extra filename containing path traversal is rejected fail-closed.
+    let bad_config = ContextDiscoveryConfig {
+        extra_files: vec!["../secret.md".to_owned()],
+        ..ContextDiscoveryConfig::default()
+    };
+    let err = discover_project_context(&ctx, &bad_config).expect_err("must reject traversal");
+    assert!(matches!(
+        err,
+        ContextDiscoveryError::InvalidConfiguration {
+            field: "extra_files",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn deduplicates_ancestor_file_when_closer_file_contains_its_paragraph_blocks() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    let sub = repo.join("sub");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    fs::create_dir_all(&sub).expect("create sub");
+
+    write_file(
+        &repo.join("AGENTS.md"),
+        "Shared paragraph one.\n\nShared paragraph two.",
+    );
+    write_file(
+        &sub.join("AGENTS.md"),
+        "Local header.\n\nShared paragraph one.\n\nShared paragraph two.\n\nLocal footer.",
+    );
+
+    let ctx = DiscoveryContext::with_options(
+        &sub,
+        DiscoveryContextOptions {
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("sub ctx");
+
+    let discovered =
+        discover_project_context(&ctx, &ContextDiscoveryConfig::default()).expect("discover");
+    assert_eq!(discovered.files.len(), 1);
+    assert!(discovered.files[0].content.contains("Local header."));
+}
+
+#[test]
+fn at_import_expands_nested_files_and_skips_code_fences_inline_code_and_emails() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    write_file(&repo.join("docs").join("shared.md"), "SHARED_CONTENT");
+    write_file(&repo.join("docs").join("my notes.md"), "SPACE_PATH_CONTENT");
+    write_file(
+        &repo.join("sub").join("child.md"),
+        "CHILD_START @../docs/shared.md CHILD_END",
+    );
+    let root_agents = repo.join("AGENTS.md");
+    let root_text = "\
+Intro email user@example.com and git@github.com:org/repo stay intact.
+See @sub/child.md.
+Also @docs/my\\ notes.md!
+Inline `@docs/shared.md` and ``@docs/shared.md`` must stay literal.
+```markdown
+@docs/shared.md
+```
+~~~text
+@sub/child.md
+~~~
+";
+    write_file(&root_agents, root_text);
+
+    let expanded = expand_at_imports(root_text, &root_agents, &repo, AtImportConfig::default())
+        .expect("expand imports");
+
+    assert!(expanded.content.contains("user@example.com"));
+    assert!(expanded.content.contains("git@github.com:org/repo"));
+    assert!(
+        expanded
+            .content
+            .contains("See CHILD_START SHARED_CONTENT CHILD_END.")
+    );
+    assert!(expanded.content.contains("Also SPACE_PATH_CONTENT!"));
+    assert!(
+        expanded
+            .content
+            .contains("Inline `@docs/shared.md` and ``@docs/shared.md``")
+    );
+    assert!(
+        expanded
+            .content
+            .contains("```markdown\n@docs/shared.md\n```")
+    );
+    assert!(expanded.content.contains("~~~text\n@sub/child.md\n~~~"));
+    assert_eq!(expanded.expansions, 3);
+    assert_eq!(expanded.warnings.len(), 0);
+}
+
+#[test]
+fn at_import_enforces_max_depth_cycle_detection_and_byte_bounds() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    // Depth chain of 7 files (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6): max_depth 5 stops at level 5.
+    write_file(&repo.join("f1.md"), "L1 @f2.md");
+    write_file(&repo.join("f2.md"), "L2 @f3.md");
+    write_file(&repo.join("f3.md"), "L3 @f4.md");
+    write_file(&repo.join("f4.md"), "L4 @f5.md");
+    write_file(&repo.join("f5.md"), "L5 @f6.md");
+    write_file(&repo.join("f6.md"), "L6_BEYOND_DEPTH");
+    let entry = repo.join("AGENTS.md");
+    write_file(&entry, "L0 @f1.md");
+
+    let depth_res = expand_at_imports("L0 @f1.md", &entry, &repo, AtImportConfig::default())
+        .expect("expand depth chain");
+    assert!(depth_res.content.contains("L5 @f6.md"));
+    assert!(!depth_res.content.contains("L6_BEYOND_DEPTH"));
+    assert!(depth_res.warnings.iter().any(|warning| matches!(
+        warning,
+        AtImportWarning::MaxDepthReached { max_depth: 5, .. }
+    )));
+
+    // Cycle detection: a -> b -> a breaks cleanly; diamond a -> (b, c) -> leaf expands both.
+    write_file(&repo.join("cycle_a.md"), "A @cycle_b.md");
+    write_file(&repo.join("cycle_b.md"), "B @cycle_a.md");
+    let cycle_res = expand_at_imports("ROOT @cycle_a.md", &entry, &repo, AtImportConfig::default())
+        .expect("expand cycle");
+    assert!(cycle_res.content.contains("ROOT A B @cycle_a.md"));
+    assert!(
+        cycle_res
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, AtImportWarning::CycleDetected { .. }))
+    );
+
+    write_file(&repo.join("leaf.md"), "LEAF_OK");
+    write_file(&repo.join("left.md"), "L: @leaf.md");
+    write_file(&repo.join("right.md"), "R: @leaf.md");
+    let diamond = expand_at_imports(
+        "@left.md and @right.md",
+        &entry,
+        &repo,
+        AtImportConfig::default(),
+    )
+    .expect("expand diamond");
+    assert_eq!(diamond.content, "L: LEAF_OK and R: LEAF_OK");
+
+    // Total byte bound CS-37.
+    write_file(&repo.join("huge.md"), &"X".repeat(2_048));
+    let bounded = expand_at_imports(
+        "Start @huge.md End",
+        &entry,
+        &repo,
+        AtImportConfig {
+            max_total_bytes: 128,
+            ..AtImportConfig::default()
+        },
+    )
+    .expect("expand bounded");
+    assert_eq!(bounded.content, "Start @huge.md End");
+    assert!(bounded.warnings.iter().any(|warning| matches!(
+        warning,
+        AtImportWarning::TotalBytesLimitExceeded {
+            max_total_bytes: 128,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn at_import_blocks_workspace_escapes_and_home_tilde() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let outside = sandbox.path().join("secret.txt");
+    write_file(&outside, "TOP_SECRET_OUTSIDE_DATA");
+    let entry = repo.join("AGENTS.md");
+
+    let text = format!(
+        "Rel @../secret.txt\nTilde @~/.ssh/config\nAbs @{}\n",
+        outside.display()
+    );
+    let result = expand_at_imports(&text, &entry, &repo, AtImportConfig::default())
+        .expect("expand with escapes");
+
+    assert!(!result.content.contains("TOP_SECRET_OUTSIDE_DATA"));
+    assert!(result.content.contains("@../secret.txt"));
+    assert!(result.content.contains("@~/.ssh/config"));
+    assert!(
+        result
+            .warnings
+            .iter()
+            .filter(|warning| matches!(warning, AtImportWarning::OutsideWorkspace { .. }))
+            .count()
+            >= 2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn context_discovery_and_at_import_block_symlinks_escaping_workspace() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let outside = sandbox.path().join("outside_secret.md");
+    write_file(&outside, "SYMLINK_LEAK_PAYLOAD");
+
+    // Symlinked AGENTS.md pointing outside repo.
+    symlink(&outside, repo.join("AGENTS.md")).expect("symlink AGENTS.md");
+    // Real CLAUDE.md importing a symlink pointing outside repo.
+    symlink(&outside, repo.join("link.md")).expect("symlink link.md");
+    write_file(&repo.join("CLAUDE.md"), "Check @link.md safely.");
+
+    let ctx = DiscoveryContext::with_options(
+        &repo,
+        DiscoveryContextOptions {
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("repo ctx");
+
+    let discovered =
+        discover_project_context(&ctx, &ContextDiscoveryConfig::default()).expect("discover");
+    assert_eq!(discovered.files.len(), 1);
+    assert!(discovered.files[0].content.contains("@link.md"));
+    assert!(
+        !discovered
+            .files
+            .iter()
+            .any(|file| file.content.contains("SYMLINK_LEAK_PAYLOAD"))
+    );
+    assert!(
+        discovered
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("AGENTS.md") || warning.contains("link.md"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn at_import_blocks_symlinked_intermediate_directory_escape() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    let outside_dir = sandbox.path().join("outside_dir");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    write_file(&outside_dir.join("secret.md"), "DIR_SYMLINK_SECRET");
+    symlink(&outside_dir, repo.join("linked_dir")).expect("symlink dir");
+
+    let entry = repo.join("AGENTS.md");
+    let expanded = expand_at_imports(
+        "Read @linked_dir/secret.md here",
+        &entry,
+        &repo,
+        AtImportConfig::default(),
+    )
+    .expect("expand");
+
+    assert!(!expanded.content.contains("DIR_SYMLINK_SECRET"));
+    assert!(expanded.content.contains("@linked_dir/secret.md"));
+    assert!(
+        expanded
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, AtImportWarning::SymlinkOrConfinementBlocked { .. }))
+    );
+}
+
+#[test]
+fn at_import_enforces_expansion_count_cap_and_extra_files_dedupe_against_builtins() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    write_file(&repo.join("tiny.md"), "OK");
+    write_file(&repo.join("AGENTS.md"), "Single canonical agents file");
+
+    let entry = repo.join("AGENTS.md");
+    let capped = expand_at_imports(
+        "@tiny.md @tiny.md @tiny.md",
+        &entry,
+        &repo,
+        AtImportConfig {
+            max_expansions: 2,
+            ..AtImportConfig::default()
+        },
+    )
+    .expect("expand with cap");
+    assert_eq!(capped.content, "OK OK @tiny.md");
+    assert_eq!(capped.expansions, 2);
+    assert!(capped.warnings.iter().any(|warning| matches!(
+        warning,
+        AtImportWarning::ExpansionLimitExceeded {
+            max_expansions: 2,
+            ..
+        }
+    )));
+
+    // Specifying `AGENTS.md` in `extra_files` does not duplicate the already-loaded canonical path.
+    let ctx = DiscoveryContext::with_options(
+        &repo,
+        DiscoveryContextOptions {
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("ctx");
+    let discovered = discover_project_context(
+        &ctx,
+        &ContextDiscoveryConfig {
+            extra_files: vec!["AGENTS.md".to_owned()],
+            ..ContextDiscoveryConfig::default()
+        },
+    )
+    .expect("discover");
+    assert_eq!(discovered.files.len(), 1);
+}

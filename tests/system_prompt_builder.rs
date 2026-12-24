@@ -1,0 +1,573 @@
+//! Integration tests for `[P0-13]` Modular System Prompt Builder, Static-Prefix Cache
+//! Stability, Overrides, Personalities, Environment/Cgroup Facts, Bounded Workspace Tree,
+//! Multi-Root Workspaces, and Synthetic First-Turn User-Message Placement Fallback.
+
+use std::fs;
+
+use oms_context_discovery::{
+    CgroupLimits, CliPromptOverrides, ContextDiscoveryError, DEFAULT_TITLE_SYSTEM_PROMPT,
+    DiscoveryContext, DiscoveryContextOptions, DiscoveryLevel, EnvironmentFacts,
+    ModelPromptOverride, OverrideContent, PersonalityPreset, SystemPromptBuilder,
+    SystemPromptOverrideSource, SystemPromptPlacement, WorkspaceTreeConfig, build_workspace_tree,
+    compose_append_prompt, discover_title_system_prompt, format_bytes, format_millicores,
+    format_unix_secs_utc, parse_linux_meminfo_total_bytes, read_cgroup_limits_from_root,
+};
+use oms_contracts::{MessageRole, ModelRole, TurnId};
+use tempfile::TempDir;
+
+fn write_file(path: &std::path::Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write fixture file");
+}
+
+fn fixed_env() -> EnvironmentFacts {
+    EnvironmentFacts {
+        os: "linux 6.12.0".to_owned(),
+        arch: "x86_64".to_owned(),
+        host_cpu_cores: Some(16),
+        host_memory_bytes: Some(32 * 1024 * 1024 * 1024),
+        cgroup_limits: CgroupLimits {
+            memory_bytes: Some(4 * 1024 * 1024 * 1024),
+            cpu_millicores: Some(2_500),
+        },
+    }
+}
+
+#[test]
+fn static_prefix_is_byte_identical_across_different_workspaces() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let home = sandbox.path().join("home");
+    let agent_dir = home.join(".oms").join("agent");
+    fs::create_dir_all(&agent_dir).expect("agent dir");
+
+    let repo_alpha = sandbox.path().join("repo-alpha");
+    let repo_beta = sandbox.path().join("repo-beta");
+    fs::create_dir_all(repo_alpha.join(".git")).expect("git alpha");
+    fs::create_dir_all(repo_beta.join(".git")).expect("git beta");
+
+    write_file(&repo_alpha.join("AGENTS.md"), "Alpha project rules.");
+    write_file(&repo_alpha.join(".oms/APPEND_SYSTEM.md"), "Alpha append.");
+    write_file(&repo_beta.join("AGENTS.md"), "Beta project rules.");
+    write_file(&repo_beta.join("sub/AGENTS.md"), "Beta nested rules.");
+
+    let ctx_alpha = DiscoveryContext::with_options(
+        &repo_alpha,
+        DiscoveryContextOptions {
+            home_dir: Some(home.clone()),
+            agent_dir: Some(agent_dir.clone()),
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("ctx alpha");
+    let ctx_beta = DiscoveryContext::with_options(
+        &repo_beta,
+        DiscoveryContextOptions {
+            home_dir: Some(home),
+            agent_dir: Some(agent_dir),
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("ctx beta");
+
+    let prompt_alpha = SystemPromptBuilder::new(ctx_alpha)
+        .with_environment_facts(fixed_env())
+        .with_tools(vec!["read".to_owned(), "edit".to_owned()])
+        .with_personality(PersonalityPreset::Pragmatic)
+        .with_model("anthropic/claude-opus-4-6")
+        .with_model_role(ModelRole::Default)
+        .build()
+        .expect("build alpha");
+
+    let prompt_beta = SystemPromptBuilder::new(ctx_beta)
+        .with_environment_facts(fixed_env())
+        .with_tools(vec!["read".to_owned(), "edit".to_owned()])
+        .with_personality(PersonalityPreset::Pragmatic)
+        .with_model("anthropic/claude-opus-4-6")
+        .with_model_role(ModelRole::Default)
+        .build()
+        .expect("build beta");
+
+    // Static prefix + typed PromptPrefixFingerprint are 100% identical across directories!
+    assert_eq!(prompt_alpha.static_prefix, prompt_beta.static_prefix);
+    assert_eq!(
+        prompt_alpha.static_prefix_fingerprint,
+        prompt_beta.static_prefix_fingerprint
+    );
+    // Dynamic `<project-context>` differs cleanly and carries workspace-specific files.
+    assert_ne!(
+        prompt_alpha.dynamic_project_context,
+        prompt_beta.dynamic_project_context
+    );
+    assert_ne!(prompt_alpha.full_digest, prompt_beta.full_digest);
+
+    let alpha_dyn = prompt_alpha
+        .dynamic_project_context
+        .as_deref()
+        .expect("alpha dynamic");
+    assert!(alpha_dyn.contains("<project-context>"));
+    assert!(alpha_dyn.contains("Alpha project rules."));
+    assert!(alpha_dyn.contains("Alpha append."));
+    assert!(alpha_dyn.contains("Memory limit: 4 GiB (cgroup; host has 32 GiB)"));
+    assert!(alpha_dyn.contains("CPU limit: 2.5 cores (cgroup quota; host has 16)"));
+
+    let beta_dyn = prompt_beta
+        .dynamic_project_context
+        .as_deref()
+        .expect("beta dynamic");
+    assert!(beta_dyn.contains("Beta project rules."));
+    assert!(beta_dyn.contains("sub/AGENTS.md"));
+}
+
+#[test]
+fn override_precedence_honors_cli_discovered_and_longest_model_match() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let home = sandbox.path().join("home");
+    let agent_dir = home.join(".oms").join("agent");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("git");
+
+    let make_ctx = || {
+        DiscoveryContext::with_options(
+            &repo,
+            DiscoveryContextOptions {
+                home_dir: Some(home.clone()),
+                agent_dir: Some(agent_dir.clone()),
+                extra_ceilings: vec![sandbox.path().to_path_buf()],
+                ..DiscoveryContextOptions::default()
+            },
+        )
+        .expect("ctx")
+    };
+
+    // 1. Per-model override: longest pattern wins when no discovered/CLI override exists.
+    let model_overrides = vec![
+        ModelPromptOverride {
+            model_pattern: "claude".to_owned(),
+            content: OverrideContent::Literal("SHORT_CLAUDE_PROMPT".to_owned()),
+        },
+        ModelPromptOverride {
+            model_pattern: "claude-opus-4".to_owned(),
+            content: OverrideContent::Template("OPUS_4_TEMPLATE\n{{personality}}".to_owned()),
+        },
+    ];
+    let model_built = SystemPromptBuilder::new(make_ctx())
+        .with_environment_facts(fixed_env())
+        .with_model("anthropic/claude-opus-4-6")
+        .with_model_overrides(model_overrides.clone())
+        .with_personality(PersonalityPreset::Friendly)
+        .build()
+        .expect("model override build");
+    assert_eq!(
+        model_built.override_source,
+        SystemPromptOverrideSource::ModelOverride {
+            pattern: "claude-opus-4".to_owned(),
+        }
+    );
+    assert!(model_built.static_prefix.contains("OPUS_4_TEMPLATE"));
+    assert!(
+        model_built
+            .static_prefix
+            .contains("Warm, supportive collaborator")
+    );
+
+    // 2. User SYSTEM_TEMPLATE.md beats per-model override.
+    write_file(
+        &agent_dir.join("SYSTEM_TEMPLATE.md"),
+        "USER_TEMPLATE_PROMPT\n{{tools}}",
+    );
+    let user_tpl = SystemPromptBuilder::new(make_ctx())
+        .with_environment_facts(fixed_env())
+        .with_model("anthropic/claude-opus-4-6")
+        .with_model_overrides(model_overrides.clone())
+        .with_tools(vec!["read".to_owned()])
+        .build()
+        .expect("user template build");
+    assert!(matches!(
+        user_tpl.override_source,
+        SystemPromptOverrideSource::DiscoveredTemplate {
+            level: DiscoveryLevel::User,
+            ..
+        }
+    ));
+    assert!(user_tpl.static_prefix.contains("USER_TEMPLATE_PROMPT"));
+    assert!(user_tpl.static_prefix.contains("# Tool Inventory\nread"));
+
+    // 3. Project SYSTEM.md beats user SYSTEM_TEMPLATE.md and expands @imports.
+    write_file(&repo.join("shared-policy.md"), "INLINED_SYSTEM_IMPORT");
+    write_file(
+        &repo.join(".oms/SYSTEM.md"),
+        "PROJECT_LITERAL_SYSTEM @../shared-policy.md",
+    );
+    let proj_lit = SystemPromptBuilder::new(make_ctx())
+        .with_environment_facts(fixed_env())
+        .with_model("anthropic/claude-opus-4-6")
+        .with_model_overrides(model_overrides)
+        .build()
+        .expect("project literal build");
+    assert!(matches!(
+        proj_lit.override_source,
+        SystemPromptOverrideSource::DiscoveredLiteral {
+            level: DiscoveryLevel::Project,
+            ..
+        }
+    ));
+    assert!(
+        proj_lit
+            .static_prefix
+            .contains("PROJECT_LITERAL_SYSTEM INLINED_SYSTEM_IMPORT")
+    );
+
+    // 4. CLI literal beats project SYSTEM.md.
+    let cli_lit = SystemPromptBuilder::new(make_ctx())
+        .with_environment_facts(fixed_env())
+        .with_cli_overrides(CliPromptOverrides {
+            system_prompt: Some(OverrideContent::Literal("CLI_WINS_ALL".to_owned())),
+            ..CliPromptOverrides::default()
+        })
+        .build()
+        .expect("cli literal");
+    assert_eq!(
+        cli_lit.override_source,
+        SystemPromptOverrideSource::CliLiteral
+    );
+    assert!(cli_lit.static_prefix.starts_with("CLI_WINS_ALL"));
+
+    // 5. Conflicting CLI literal + CLI template fails closed.
+    let conflict = SystemPromptBuilder::new(make_ctx())
+        .with_cli_overrides(CliPromptOverrides {
+            system_prompt: Some(OverrideContent::Literal("A".to_owned())),
+            system_prompt_template: Some(OverrideContent::Template("B".to_owned())),
+            append_system_prompt: None,
+        })
+        .build()
+        .expect_err("must reject conflicting CLI overrides");
+    assert!(matches!(
+        conflict,
+        ContextDiscoveryError::ConflictingOverrides { .. }
+    ));
+
+    // 6. Empty CLI template fails closed.
+    let empty_tpl = SystemPromptBuilder::new(make_ctx())
+        .with_cli_overrides(CliPromptOverrides {
+            system_prompt_template: Some(OverrideContent::Template("   \n".to_owned())),
+            ..CliPromptOverrides::default()
+        })
+        .build()
+        .expect_err("must reject empty CLI template");
+    assert!(matches!(
+        empty_tpl,
+        ContextDiscoveryError::InvalidTemplate { .. }
+    ));
+}
+
+#[test]
+fn personality_presets_override_and_title_system_discovery_work() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let home = sandbox.path().join("home");
+    let agent_dir = home.join(".oms").join("agent");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("git");
+    fs::create_dir_all(&agent_dir).expect("agent_dir");
+
+    let make_ctx = || {
+        DiscoveryContext::with_options(
+            &repo,
+            DiscoveryContextOptions {
+                home_dir: Some(home.clone()),
+                agent_dir: Some(agent_dir.clone()),
+                extra_ceilings: vec![sandbox.path().to_path_buf()],
+                ..DiscoveryContextOptions::default()
+            },
+        )
+        .expect("ctx")
+    };
+
+    // Bundled TITLE_SYSTEM default when no override file exists.
+    let mut warnings = Vec::new();
+    let bundled_title = discover_title_system_prompt(&make_ctx(), 0, &mut warnings);
+    assert_eq!(bundled_title.level, DiscoveryLevel::Bundled);
+    assert_eq!(bundled_title.content, DEFAULT_TITLE_SYSTEM_PROMPT);
+
+    // User TITLE_SYSTEM.md, then project TITLE_SYSTEM.md overrides user.
+    write_file(&agent_dir.join("TITLE_SYSTEM.md"), "USER_TITLE_PROMPT");
+    let user_title = discover_title_system_prompt(&make_ctx(), 0, &mut warnings);
+    assert_eq!(user_title.level, DiscoveryLevel::User);
+    assert_eq!(user_title.content, "USER_TITLE_PROMPT");
+
+    write_file(&repo.join(".oms/TITLE_SYSTEM.md"), "PROJECT_TITLE_PROMPT");
+    let project_title = discover_title_system_prompt(&make_ctx(), 0, &mut warnings);
+    assert_eq!(project_title.level, DiscoveryLevel::Project);
+    assert_eq!(project_title.content, "PROJECT_TITLE_PROMPT");
+
+    // PERSONALITY.md overrides preset when preset != None; PersonalityPreset::None omits block.
+    write_file(
+        &agent_dir.join("PERSONALITY.md"),
+        "Custom concise security-focused persona.",
+    );
+    let with_override = SystemPromptBuilder::new(make_ctx())
+        .with_environment_facts(fixed_env())
+        .with_personality(PersonalityPreset::Default)
+        .build()
+        .expect("with personality override");
+    assert!(
+        with_override
+            .static_prefix
+            .contains("Custom concise security-focused persona.")
+    );
+
+    let with_none = SystemPromptBuilder::new(make_ctx())
+        .with_environment_facts(fixed_env())
+        .with_personality(PersonalityPreset::None)
+        .build()
+        .expect("with none personality");
+    assert!(!with_none.static_prefix.contains("# Personality"));
+    assert!(
+        !with_none
+            .static_prefix
+            .contains("Custom concise security-focused persona.")
+    );
+
+    // Compose append keeps user instructions clearly separated from generated parts.
+    let composed = compose_append_prompt(
+        &["Generated memory block".to_owned()],
+        Some("User override text"),
+    )
+    .expect("composed append");
+    assert!(composed.contains("Generated memory block"));
+    assert!(composed.contains("## User Instructions"));
+    assert!(composed.contains("User override text"));
+}
+
+#[test]
+fn parses_cgroup_v2_and_v1_ancestry_limits_and_meminfo() {
+    // cgroup v2: parent limits tighter than leaf -> tightest ancestor wins.
+    let v2_root = TempDir::new().expect("v2 root");
+    write_file(
+        &v2_root.path().join("proc/self/cgroup"),
+        "0::/kubepods/pod1/container1\n",
+    );
+    write_file(
+        &v2_root.path().join("sys/fs/cgroup/kubepods/memory.max"),
+        "2147483648\n",
+    );
+    write_file(
+        &v2_root
+            .path()
+            .join("sys/fs/cgroup/kubepods/pod1/container1/memory.max"),
+        "4294967296\n",
+    );
+    write_file(
+        &v2_root
+            .path()
+            .join("sys/fs/cgroup/kubepods/pod1/container1/cpu.max"),
+        "150000 100000\n",
+    );
+    let v2_limits = read_cgroup_limits_from_root(v2_root.path());
+    assert_eq!(v2_limits.memory_bytes, Some(2_147_483_648));
+    assert_eq!(v2_limits.cpu_millicores, Some(1_500));
+    assert_eq!(format_bytes(2_147_483_648), "2 GiB");
+    assert_eq!(format_millicores(1_500), "1.5 cores");
+    assert_eq!(format_millicores(1_000), "1 core");
+
+    // cgroup v1: memory + cpu quota/period.
+    let v1_root = TempDir::new().expect("v1 root");
+    write_file(
+        &v1_root.path().join("proc/self/cgroup"),
+        "2:memory:/docker/abc\n3:cpu,cpuacct:/docker/abc\n",
+    );
+    write_file(
+        &v1_root
+            .path()
+            .join("sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes"),
+        "1073741824\n",
+    );
+    write_file(
+        &v1_root
+            .path()
+            .join("sys/fs/cgroup/cpu,cpuacct/docker/abc/cpu.cfs_quota_us"),
+        "200000\n",
+    );
+    write_file(
+        &v1_root
+            .path()
+            .join("sys/fs/cgroup/cpu,cpuacct/docker/abc/cpu.cfs_period_us"),
+        "100000\n",
+    );
+    let v1_limits = read_cgroup_limits_from_root(v1_root.path());
+    assert_eq!(v1_limits.memory_bytes, Some(1_073_741_824));
+    assert_eq!(v1_limits.cpu_millicores, Some(2_000));
+
+    // /proc/meminfo parsing.
+    let mem = parse_linux_meminfo_total_bytes("MemTotal:       16384000 kB\nMemFree: 100 kB\n");
+    assert_eq!(mem, Some(16_384_000 * 1024));
+}
+
+#[test]
+fn bounded_workspace_tree_multi_root_and_synthetic_first_turn_user_placement() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo_primary = sandbox.path().join("primary");
+    let repo_extra = sandbox.path().join("extra-workspace");
+    fs::create_dir_all(repo_primary.join(".git")).expect("git primary");
+    fs::create_dir_all(repo_extra.join(".git")).expect("git extra");
+
+    // Deliberately leave an unclosed code fence in AGENTS.md to verify fence closing.
+    write_file(
+        &repo_primary.join("AGENTS.md"),
+        "Primary context\n```rust\nfn unclosed() {}",
+    );
+    write_file(&repo_extra.join("AGENTS.md"), "Extra workspace context");
+
+    // Populate enough files to exercise per_dir_limit truncation.
+    for index in 0..8 {
+        write_file(
+            &repo_primary.join(format!("src/file_{index:02}.rs")),
+            "pub fn item() {}\n",
+        );
+    }
+
+    let tree = build_workspace_tree(
+        &repo_primary,
+        WorkspaceTreeConfig {
+            max_depth: 3,
+            per_dir_limit: 4,
+            line_cap: 10,
+            max_walk_entries: 100,
+        },
+    )
+    .expect("build workspace tree");
+    assert!(tree.truncated);
+    assert!(tree.rendered.contains("src/"));
+    assert!(tree.rendered.contains("… "));
+    assert_eq!(format_unix_secs_utc(0), "1970-01-01 00:00");
+    assert_eq!(format_unix_secs_utc(1_700_000_000), "2023-11-14 22:13");
+
+    let ctx = DiscoveryContext::with_options(
+        &repo_primary,
+        DiscoveryContextOptions {
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("ctx");
+
+    // Synthetic first-turn user-message placement fallback + multi-root + workspace tree.
+    let built = SystemPromptBuilder::new(ctx.clone())
+        .with_environment_facts(fixed_env())
+        .with_additional_workspace_roots(vec![repo_extra.clone()])
+        .with_include_workspace_tree(true)
+        .with_workspace_tree_config(WorkspaceTreeConfig {
+            per_dir_limit: 4,
+            line_cap: 12,
+            ..WorkspaceTreeConfig::default()
+        })
+        .with_placement(SystemPromptPlacement::SyntheticFirstTurnUser)
+        .build()
+        .expect("build synthetic prompt");
+
+    assert_eq!(built.messages.len(), 1);
+    assert_eq!(built.messages[0].role, MessageRole::User);
+    assert!(built.messages[0].is_synthetic);
+    assert!(
+        built.messages[0]
+            .content
+            .starts_with("<system-instructions>")
+    );
+    assert!(
+        built.messages[0]
+            .content
+            .contains("Extra workspace context")
+    );
+    assert!(built.messages[0].content.contains("<workspace-roots>"));
+    assert!(built.messages[0].content.contains("<workspace-tree>"));
+    // Unclosed code fence in AGENTS.md was closed before `</file>`.
+    assert!(
+        built.messages[0]
+            .content
+            .contains("fn unclosed() {}\n```\n</file>")
+    );
+
+    let canonical = built.to_canonical_messages(TurnId::initial(), 1_700_000_000_000);
+    assert_eq!(canonical.len(), 1);
+    assert_eq!(canonical[0].role, MessageRole::User);
+    assert_eq!(canonical[0].entry_id, 1);
+
+    // StaticSystemDynamicUser keeps static prefix in System and dynamic context in synthetic User.
+    let split = SystemPromptBuilder::new(ctx.clone())
+        .with_environment_facts(fixed_env())
+        .with_placement(SystemPromptPlacement::StaticSystemDynamicUser)
+        .build()
+        .expect("build split placement");
+    assert_eq!(split.messages.len(), 2);
+    assert_eq!(split.messages[0].role, MessageRole::System);
+    assert!(split.messages[0].cacheable_static_prefix);
+    assert!(!split.messages[0].is_synthetic);
+    assert_eq!(split.messages[1].role, MessageRole::User);
+    assert!(split.messages[1].is_synthetic);
+    assert!(!split.messages[1].cacheable_static_prefix);
+
+    // DeveloperRole placement emits both static prefix and dynamic context as Developer messages.
+    let dev = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_placement(SystemPromptPlacement::DeveloperRole)
+        .build()
+        .expect("build developer placement");
+    assert_eq!(dev.messages.len(), 2);
+    assert_eq!(dev.messages[0].role, MessageRole::Developer);
+    assert_eq!(dev.messages[1].role, MessageRole::Developer);
+}
+
+#[test]
+fn cli_file_overrides_and_subagent_exclude_agents_md_work_end_to_end() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("git");
+
+    write_file(&repo.join("AGENTS.md"), "TOP_LEVEL_AGENTS_ONLY");
+    write_file(&repo.join("CLAUDE.md"), "CLAUDE_KEPT_FOR_SUBAGENT");
+    write_file(&repo.join("imported-append.md"), "IMPORTED_APPEND_LINE");
+    let cli_tpl = repo.join("custom-tpl.md");
+    let cli_append = repo.join("custom-append.md");
+    write_file(&cli_tpl, "CLI_TEMPLATE_HEADER\n{{personality}}");
+    write_file(&cli_append, "APPEND_TOP @imported-append.md");
+
+    let ctx = DiscoveryContext::with_options(
+        &repo,
+        DiscoveryContextOptions {
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("ctx");
+
+    let built = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_personality(PersonalityPreset::Default)
+        .with_exclude_agents_md(true)
+        .with_cli_overrides(CliPromptOverrides {
+            system_prompt: None,
+            system_prompt_template: Some(OverrideContent::TemplateFile(cli_tpl)),
+            append_system_prompt: Some(OverrideContent::LiteralFile(cli_append)),
+        })
+        .build()
+        .expect("build cli file overrides");
+
+    assert_eq!(
+        built.override_source,
+        SystemPromptOverrideSource::CliTemplate
+    );
+    assert!(built.static_prefix.contains("CLI_TEMPLATE_HEADER"));
+    assert!(
+        built
+            .static_prefix
+            .contains("Evidence-first terse engineer")
+    );
+
+    let dynamic = built.dynamic_project_context.as_deref().expect("dynamic");
+    assert!(!dynamic.contains("TOP_LEVEL_AGENTS_ONLY"));
+    assert!(dynamic.contains("CLAUDE_KEPT_FOR_SUBAGENT"));
+    assert!(dynamic.contains("APPEND_TOP IMPORTED_APPEND_LINE"));
+}
