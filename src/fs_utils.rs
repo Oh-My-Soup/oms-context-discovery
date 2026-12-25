@@ -534,6 +534,8 @@ pub(crate) fn walk_confined_subdir(
                     entries: Vec::new(),
                     truncated: has_children,
                     limit_reason: has_children.then_some(WalkLimitReason::MaxDepth),
+                    problems: Vec::new(),
+                    omitted_problems: 0,
                 }))
             }
             Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => Ok(None),
@@ -645,6 +647,8 @@ pub(crate) fn walk_confined_subdir(
         entries,
         truncated,
         limit_reason,
+        problems: Vec::new(),
+        omitted_problems: 0,
     }))
 }
 
