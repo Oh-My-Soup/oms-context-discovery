@@ -62,16 +62,29 @@ pub(crate) fn discover_codex_provider(
     ctx: &DiscoveryContext,
     include_user_scopes: bool,
     limits: ScanLimits,
+    include_prompts: bool,
 ) -> CodexEcosystemOutput {
     let mut output = CodexEcosystemOutput::default();
 
     for ancestor in ctx.project_ancestors() {
-        scan_codex_anchor(&ancestor.dir, DiscoveryLevel::Project, limits, &mut output);
+        scan_codex_anchor(
+            &ancestor.dir,
+            DiscoveryLevel::Project,
+            limits,
+            include_prompts,
+            &mut output,
+        );
     }
 
     if include_user_scopes {
         if let Some(ref home_dir) = ctx.home {
-            scan_codex_anchor(home_dir, DiscoveryLevel::User, limits, &mut output);
+            scan_codex_anchor(
+                home_dir,
+                DiscoveryLevel::User,
+                limits,
+                include_prompts,
+                &mut output,
+            );
         }
     }
 
@@ -82,6 +95,7 @@ fn scan_codex_anchor(
     anchor_dir: &Path,
     level: DiscoveryLevel,
     limits: ScanLimits,
+    include_prompts: bool,
     output: &mut CodexEcosystemOutput,
 ) {
     let Some(safe_anchor) = open_anchor_or_warn(anchor_dir, "codex", &mut output.warnings) else {
@@ -136,13 +150,15 @@ fn scan_codex_anchor(
     );
 
     // 2. Prompts: `.codex/prompts/**/*.md`.
-    scan_prompt_templates_dir(
-        &safe_anchor,
-        &spec,
-        ".codex/prompts",
-        &mut output.prompts,
-        &mut output.warnings,
-    );
+    if include_prompts {
+        scan_prompt_templates_dir(
+            &safe_anchor,
+            &spec,
+            ".codex/prompts",
+            &mut output.prompts,
+            &mut output.warnings,
+        );
+    }
 
     // 3. Skills: `.codex/skills/*/SKILL.md`.
     scan_ecosystem_skills_dir(

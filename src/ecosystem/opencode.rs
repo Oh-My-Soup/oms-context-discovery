@@ -69,11 +69,12 @@ pub(crate) fn discover_opencode_provider(
     include_user_scopes: bool,
     opencode_user_dir: Option<&Path>,
     limits: ScanLimits,
+    include_prompts: bool,
 ) -> OpencodeEcosystemOutput {
     let mut output = OpencodeEcosystemOutput::default();
 
     for ancestor in ctx.project_ancestors() {
-        scan_opencode_project_anchor(&ancestor.dir, limits, &mut output);
+        scan_opencode_project_anchor(&ancestor.dir, limits, include_prompts, &mut output);
     }
 
     if include_user_scopes {
@@ -83,6 +84,7 @@ pub(crate) fn discover_opencode_provider(
                 "",
                 DiscoveryLevel::User,
                 limits,
+                include_prompts,
                 &mut output,
             );
         } else if let Some(ref home_dir) = ctx.home {
@@ -91,6 +93,7 @@ pub(crate) fn discover_opencode_provider(
                 ".config/opencode",
                 DiscoveryLevel::User,
                 limits,
+                include_prompts,
                 &mut output,
             );
         }
@@ -102,6 +105,7 @@ pub(crate) fn discover_opencode_provider(
 fn scan_opencode_project_anchor(
     anchor_dir: &Path,
     limits: ScanLimits,
+    include_prompts: bool,
     output: &mut OpencodeEcosystemOutput,
 ) {
     let Some(safe_anchor) = open_anchor_or_warn(anchor_dir, "opencode", &mut output.warnings)
@@ -142,7 +146,7 @@ fn scan_opencode_project_anchor(
         }
     }
 
-    scan_opencode_subtrees(&safe_anchor, &spec, ".opencode", output);
+    scan_opencode_subtrees(&safe_anchor, &spec, ".opencode", include_prompts, output);
 }
 
 fn scan_opencode_direct_dir(
@@ -150,6 +154,7 @@ fn scan_opencode_direct_dir(
     rel_base: &str,
     level: DiscoveryLevel,
     limits: ScanLimits,
+    include_prompts: bool,
     output: &mut OpencodeEcosystemOutput,
 ) {
     let Some(safe_anchor) = open_anchor_or_warn(anchor_dir, "opencode", &mut output.warnings)
@@ -188,13 +193,14 @@ fn scan_opencode_direct_dir(
         (commented_json_rel.as_str(), "jsonc"),
     ];
     load_opencode_config_layers(&safe_anchor, &spec, &layers, output);
-    scan_opencode_subtrees(&safe_anchor, &spec, rel_base, output);
+    scan_opencode_subtrees(&safe_anchor, &spec, rel_base, include_prompts, output);
 }
 
 fn scan_opencode_subtrees(
     safe_anchor: &SafeDir,
     spec: &SourceSpec<'_>,
     rel_base: &str,
+    include_prompts: bool,
     output: &mut OpencodeEcosystemOutput,
 ) {
     // Instructions.
@@ -215,13 +221,15 @@ fn scan_opencode_subtrees(
     );
 
     // Prompts.
-    scan_prompt_templates_dir(
-        safe_anchor,
-        spec,
-        &join_optional_rel(rel_base, "prompts"),
-        &mut output.prompts,
-        &mut output.warnings,
-    );
+    if include_prompts {
+        scan_prompt_templates_dir(
+            safe_anchor,
+            spec,
+            &join_optional_rel(rel_base, "prompts"),
+            &mut output.prompts,
+            &mut output.warnings,
+        );
+    }
 
     // Skills.
     scan_ecosystem_skills_dir(

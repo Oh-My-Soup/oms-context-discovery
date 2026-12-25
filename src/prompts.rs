@@ -42,7 +42,7 @@ use crate::{
     ecosystem::{
         scan::{
             ScanLimits, SourceSpec, derive_concise_description, has_markdown_extension,
-            open_anchor_or_warn, strip_markdown_extension,
+            is_valid_command_or_agent_name, open_anchor_or_warn, strip_markdown_extension,
         },
         types::{
             DiscoveryEcosystem, DiscoverySource, PrecedenceOrder, ShadowedItem,
@@ -650,12 +650,7 @@ fn parse_prompt_template_markdown(
         .get("name")
         .and_then(FrontmatterValue::as_str)
         .map(str::trim)
-        .filter(|val| {
-            !val.is_empty()
-                && !val.contains('/')
-                && !val.contains('\\')
-                && !val.chars().any(char::is_whitespace)
-        })
+        .filter(|val| is_valid_command_or_agent_name(val))
         .unwrap_or(&default_name)
         .to_owned();
 

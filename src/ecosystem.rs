@@ -44,13 +44,14 @@ pub use self::{
     types::{
         ContentTrustTag, DeclarativeSettingsDescriptor, DiscoveredAgentDescriptor,
         DiscoveredCommandEntry, DiscoveredInstruction, DiscoveredSkillEntry, DiscoveryEcosystem,
-        DiscoverySource, MAX_ECOSYSTEM_AGENTS, MAX_ECOSYSTEM_INSTRUCTIONS,
-        MAX_ECOSYSTEM_MCP_SERVERS, MAX_ECOSYSTEM_PLUGINS, MAX_ECOSYSTEM_SETTINGS, MAX_SSH_HOSTS,
-        McpAuthDescriptor, McpAuthKind, McpEnvPolicy, McpHeaderPolicy, McpOAuthDescriptor,
-        McpServerDescriptor, McpTransportKind, PluginComponentKind, PluginManifestDescriptor,
-        PluginManifestFormat, PrecedenceOrder, PrecedenceResolution, REDACTED_SECRET_SENTINEL,
-        ShadowedItem, SshHostInventoryEntry, UntrustedContentFrame, is_same_mcp_connection,
-        is_sensitive_key, redact_json_value, redact_url_for_display, tag_untrusted_content,
+        DiscoverySource, MAX_ECOSYSTEM_AGENTS, MAX_ECOSYSTEM_COMMANDS, MAX_ECOSYSTEM_INSTRUCTIONS,
+        MAX_ECOSYSTEM_MCP_SERVERS, MAX_ECOSYSTEM_PLUGINS, MAX_ECOSYSTEM_SETTINGS,
+        MAX_ECOSYSTEM_SKILLS, MAX_SSH_HOSTS, McpAuthDescriptor, McpAuthKind, McpEnvPolicy,
+        McpHeaderPolicy, McpOAuthDescriptor, McpServerDescriptor, McpTransportKind,
+        PluginComponentKind, PluginManifestDescriptor, PluginManifestFormat, PrecedenceOrder,
+        PrecedenceResolution, REDACTED_SECRET_SENTINEL, ShadowedItem, SshHostInventoryEntry,
+        UntrustedContentFrame, is_same_mcp_connection, is_sensitive_key, redact_json_value,
+        redact_url_for_display, tag_untrusted_content,
     },
 };
 use self::{
@@ -201,9 +202,9 @@ pub fn discover_ecosystem(
         warnings.extend(claude_out.warnings);
     }
 
-    // 4. Codex (`.codex/` & `~/.codex/`).
+    // 4. Codex (`.codex/` & `~/.codex/`). Prompt templates are scanned once in step 7.
     if config.ecosystems.contains(&DiscoveryEcosystem::Codex) {
-        let codex_out = discover_codex_provider(ctx, config.include_user_scopes, limits);
+        let codex_out = discover_codex_provider(ctx, config.include_user_scopes, limits, false);
         raw_instructions.extend(codex_out.instructions);
         raw_skills.extend(codex_out.skills);
         raw_agents.extend(codex_out.agents);
@@ -225,12 +226,14 @@ pub fn discover_ecosystem(
     }
 
     // 5. OpenCode (`opencode.json[c]`, `.opencode/`, `~/.config/opencode/`).
+    // Prompt templates are scanned once in step 7.
     if config.ecosystems.contains(&DiscoveryEcosystem::Opencode) {
         let oc_out = discover_opencode_provider(
             ctx,
             config.include_user_scopes,
             config.opencode_user_dir.as_deref(),
             limits,
+            false,
         );
         raw_instructions.extend(oc_out.instructions);
         raw_skills.extend(oc_out.skills);
@@ -373,6 +376,7 @@ pub fn discover_codex_ecosystem(
             max_file_bytes,
             max_entries_per_dir,
         },
+        true,
     )
 }
 
@@ -393,6 +397,7 @@ pub fn discover_opencode_ecosystem(
             max_file_bytes,
             max_entries_per_dir,
         },
+        true,
     )
 }
 

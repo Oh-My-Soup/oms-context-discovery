@@ -9,7 +9,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::ecosystem::{
-    redaction::{REDACTED_SECRET_SENTINEL, redact_url_for_display},
+    redaction::{
+        REDACTED_SECRET_SENTINEL, redact_args_for_display, redact_string_for_display,
+        redact_url_for_display,
+    },
     types::DiscoverySource,
 };
 
@@ -97,7 +100,10 @@ impl fmt::Debug for McpAuthDescriptor {
                     .as_ref()
                     .map(|_| REDACTED_SECRET_SENTINEL),
             )
-            .field("resource", &self.resource)
+            .field(
+                "resource",
+                &self.resource.as_deref().map(redact_string_for_display),
+            )
             .finish()
     }
 }
@@ -141,7 +147,10 @@ impl fmt::Debug for McpOAuthDescriptor {
                     .map(|_| REDACTED_SECRET_SENTINEL),
             )
             .field("scope", &self.scope)
-            .field("redirect_uri", &self.redirect_uri)
+            .field(
+                "redirect_uri",
+                &self.redirect_uri.as_deref().map(redact_url_for_display),
+            )
             .field("callback_port", &self.callback_port)
             .field("callback_path", &self.callback_path)
             .field("prompt", &self.prompt)
@@ -231,6 +240,8 @@ impl fmt::Debug for McpServerDescriptor {
             .map(|key| (key.as_str(), REDACTED_SECRET_SENTINEL))
             .collect();
         let redacted_url = self.url.as_deref().map(redact_url_for_display);
+        let redacted_command = self.command.as_deref().map(redact_string_for_display);
+        let redacted_args = redact_args_for_display(&self.args);
 
         formatter
             .debug_struct("McpServerDescriptor")
@@ -241,8 +252,8 @@ impl fmt::Debug for McpServerDescriptor {
             .field("instructions", &self.instructions)
             .field("platforms", &self.platforms)
             .field("transport", &self.transport)
-            .field("command", &self.command)
-            .field("args", &self.args)
+            .field("command", &redacted_command)
+            .field("args", &redacted_args)
             .field("cwd", &self.cwd)
             .field("env", &redacted_env)
             .field("env_var_refs", &self.env_var_refs)
@@ -265,8 +276,7 @@ impl fmt::Display for McpServerDescriptor {
             McpTransportKind::Stdio => self
                 .command
                 .as_deref()
-                .unwrap_or("<missing-command>")
-                .to_owned(),
+                .map_or_else(|| "<missing-command>".to_owned(), redact_string_for_display),
             McpTransportKind::Http | McpTransportKind::Sse => self
                 .url
                 .as_deref()

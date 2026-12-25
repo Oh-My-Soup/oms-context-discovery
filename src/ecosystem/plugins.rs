@@ -743,15 +743,13 @@ fn resolve_manifest_rel_dirs(
         dirs.push(fallback.to_owned());
     }
     for (key, raw_path) in configured {
-        let stripped = raw_path.trim_start_matches("./");
-        match validate_relative_path(stripped) {
-            Ok(parts) => {
-                let rel = parts.join("/");
+        match normalize_plugin_rel_dir(&raw_path) {
+            Ok(rel) => {
                 if seen.insert(rel.clone()) {
                     dirs.push(rel);
                 }
             }
-            Err(_) => {
+            Err(()) => {
                 warnings.push(format!(
                     "[claude-plugins] ignoring `{key}` path outside plugin root for `{plugin_name}`: `{raw_path}`"
                 ));
@@ -763,6 +761,28 @@ fn resolve_manifest_rel_dirs(
         dirs,
         declared: true,
     }
+}
+
+fn normalize_plugin_rel_dir(raw_path: &str) -> Result<String, ()> {
+    let mut current = raw_path.trim();
+    if current == "." || current == "./" {
+        return Ok(String::new());
+    }
+    while let Some(rest) = current.strip_prefix("./") {
+        current = rest;
+    }
+    if current.is_empty() || current == "." {
+        return Ok(String::new());
+    }
+    if current.starts_with('/') {
+        return Err(());
+    }
+    let trimmed_trailing = current.trim_end_matches('/');
+    if trimmed_trailing.is_empty() {
+        return Err(());
+    }
+    let parts = validate_relative_path(trimmed_trailing).map_err(|_| ())?;
+    Ok(parts.join("/"))
 }
 
 fn read_json_object_confined(

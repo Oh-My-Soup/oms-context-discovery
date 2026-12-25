@@ -19,8 +19,9 @@ use crate::{
     ecosystem::{
         scan::ScanLimits,
         types::{
-            DiscoveredSkillEntry, DiscoveryEcosystem, DiscoverySource, McpServerDescriptor,
-            PluginComponentKind, PluginManifestDescriptor, PluginManifestFormat,
+            DiscoveredSkillEntry, DiscoveryEcosystem, DiscoverySource, MAX_ECOSYSTEM_SKILLS,
+            McpServerDescriptor, PluginComponentKind, PluginManifestDescriptor,
+            PluginManifestFormat,
         },
     },
     fs_utils::{
@@ -297,6 +298,9 @@ fn scan_agent_plugin_skills(
     out_skills: &mut Vec<DiscoveredSkillEntry>,
     warnings: &mut Vec<String>,
 ) {
+    if out_skills.len() >= MAX_ECOSYSTEM_SKILLS {
+        return;
+    }
     let plugin_name = &load_ctx.manifest.name;
     let entries = match list_confined_subdir(
         load_ctx.safe_root,
@@ -322,6 +326,12 @@ fn scan_agent_plugin_skills(
     };
 
     for entry in entries {
+        if out_skills.len() >= MAX_ECOSYSTEM_SKILLS {
+            warnings.push(format!(
+                "ecosystem skill limit ({MAX_ECOSYSTEM_SKILLS}) reached; skipping remaining skills"
+            ));
+            break;
+        }
         if entry.name.starts_with('.') {
             continue;
         }

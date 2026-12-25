@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use oms_platform_fs_safe::{EntryKind, validate_relative_path};
+use oms_platform_fs_safe::{EntryKind, FsSafeError, SafeDir, validate_relative_path};
 
 use crate::{
     ecosystem::{
@@ -168,11 +168,7 @@ fn parse_agent_plugin_stdio(
         let components = validate_relative_path(rel)
             .map_err(|_| "`command` resolves outside the plugin root".to_owned())?;
         let normalized_rel = components.join("/");
-        if let Ok(entry_info) = safe_root.stat_entry(&normalized_rel) {
-            if entry_info.kind == EntryKind::Symlink {
-                return Err("`command` cannot be a symlink".to_owned());
-            }
-        }
+        verify_confined_relative_target(safe_root, &normalized_rel, "command", false)?;
         forward_slash_display(&join_fs_rel(root_dir, &normalized_rel))
     } else if command.contains('/') || command.contains('\\') {
         return Err(
@@ -222,7 +218,7 @@ fn parse_agent_plugin_stdio(
             let cwd_str = raw_cwd
                 .as_str()
                 .ok_or_else(|| "`cwd` must be a string".to_owned())?;
-            validate_and_resolve_agent_plugin_cwd(cwd_str, root_dir, plugin_data_dir)?
+            validate_and_resolve_agent_plugin_cwd(safe_root, cwd_str, root_dir, plugin_data_dir)?
         }
     };
 
@@ -252,6 +248,7 @@ fn parse_agent_plugin_stdio(
 }
 
 fn validate_and_resolve_agent_plugin_cwd(
+    safe_root: &SafeDir,
     raw_cwd: &str,
     root_dir: &Path,
     data_dir: &Path,
@@ -260,36 +257,89 @@ fn validate_and_resolve_agent_plugin_cwd(
         return Ok(forward_slash_display(root_dir));
     }
     if raw_cwd == "${PLUGIN_DATA}" {
+        verify_optional_data_root(data_dir, None)?;
         return Ok(forward_slash_display(data_dir));
     }
     if let Some(sub) = raw_cwd.strip_prefix("${PLUGIN_ROOT}/") {
         let components = validate_relative_path(sub)
             .map_err(|_| "`cwd` resolves outside the plugin root".to_owned())?;
+        let normalized_rel = components.join("/");
+        verify_confined_relative_target(safe_root, &normalized_rel, "cwd", true)?;
         return Ok(forward_slash_display(&join_fs_rel(
             root_dir,
-            &components.join("/"),
+            &normalized_rel,
         )));
     }
     if let Some(sub) = raw_cwd.strip_prefix("${PLUGIN_DATA}/") {
         let components = validate_relative_path(sub)
             .map_err(|_| "`cwd` resolves outside the plugin data directory".to_owned())?;
+        let normalized_rel = components.join("/");
+        verify_optional_data_root(data_dir, Some(&normalized_rel))?;
         return Ok(forward_slash_display(&join_fs_rel(
             data_dir,
-            &components.join("/"),
+            &normalized_rel,
         )));
     }
     if let Some(sub) = raw_cwd.strip_prefix("./") {
         let components = validate_relative_path(sub)
             .map_err(|_| "`cwd` resolves outside the plugin root".to_owned())?;
+        let normalized_rel = components.join("/");
+        verify_confined_relative_target(safe_root, &normalized_rel, "cwd", true)?;
         return Ok(forward_slash_display(&join_fs_rel(
             root_dir,
-            &components.join("/"),
+            &normalized_rel,
         )));
     }
     Err(
         "`cwd` must be plugin-relative or rooted at `${PLUGIN_ROOT}` or `${PLUGIN_DATA}`"
             .to_owned(),
     )
+}
+
+fn verify_optional_data_root(data_dir: &Path, rel_subpath: Option<&str>) -> Result<(), String> {
+    match SafeDir::open(data_dir) {
+        Ok(safe_data) => {
+            if let Some(sub) = rel_subpath {
+                verify_confined_relative_target(&safe_data, sub, "cwd", true)?;
+            }
+            Ok(())
+        }
+        Err(FsSafeError::NotFound { .. }) => Ok(()),
+        Err(FsSafeError::SymlinkBlocked { .. }) => {
+            Err("`cwd` traverses a symlink outside confinement".to_owned())
+        }
+        Err(error) => Err(format!("`cwd` failed confinement check: {error}")),
+    }
+}
+
+fn verify_confined_relative_target(
+    safe_root: &SafeDir,
+    normalized_rel: &str,
+    field_name: &str,
+    expect_dir: bool,
+) -> Result<(), String> {
+    match safe_root.stat_entry(normalized_rel) {
+        Ok(entry_info) => {
+            if entry_info.kind == EntryKind::Symlink {
+                return Err(format!("`{field_name}` cannot be a symlink"));
+            }
+            if expect_dir && entry_info.kind != EntryKind::Directory {
+                return Err(format!("`{field_name}` must resolve to a directory"));
+            }
+            if !expect_dir && entry_info.kind == EntryKind::Directory {
+                return Err(format!("`{field_name}` cannot be a directory"));
+            }
+            Ok(())
+        }
+        Err(FsSafeError::NotFound { .. }) => Ok(()),
+        Err(FsSafeError::SymlinkBlocked { .. }) => Err(format!(
+            "`{field_name}` traverses a symlink outside confinement"
+        )),
+        Err(FsSafeError::PathEscape { .. }) => {
+            Err(format!("`{field_name}` escapes the confined root"))
+        }
+        Err(error) => Err(format!("`{field_name}` failed confinement check: {error}")),
+    }
 }
 
 fn parse_agent_plugin_remote(

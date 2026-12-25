@@ -227,19 +227,20 @@ fn score_template_candidate(
         .iter()
         .any(|alias| alias.eq_ignore_ascii_case(raw_query))
     {
-        let start = name_lower
+        let indices = name_lower
             .rfind(query_lower)
             .and_then(|byte_idx| {
                 name_lower
                     .get(..byte_idx)
                     .map(|prefix| prefix.chars().count())
             })
-            .unwrap_or(0);
-        let indices = (start
-            ..start
-                .saturating_add(query_chars.len())
-                .min(name_chars.len()))
-            .collect();
+            .map_or_else(Vec::new, |start| {
+                (start
+                    ..start
+                        .saturating_add(query_chars.len())
+                        .min(name_chars.len()))
+                    .collect()
+            });
         return Some((900, indices));
     }
 

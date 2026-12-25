@@ -25,6 +25,12 @@ use crate::{
 /// Maximum declarative instructions collected in a single ecosystem discovery pass (`CS-37`).
 pub const MAX_ECOSYSTEM_INSTRUCTIONS: usize = 512;
 
+/// Maximum declarative Markdown slash commands collected in a single pass (`CS-37`).
+pub const MAX_ECOSYSTEM_COMMANDS: usize = 512;
+
+/// Maximum declarative `SKILL.md` skills collected in a single pass (`CS-37`).
+pub const MAX_ECOSYSTEM_SKILLS: usize = 1_024;
+
 /// Maximum declarative agent descriptors collected in a single pass (`CS-37`).
 pub const MAX_ECOSYSTEM_AGENTS: usize = 512;
 

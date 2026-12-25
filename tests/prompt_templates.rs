@@ -517,3 +517,59 @@ fn prompt_template_discovery_blocks_symlinks_and_enforces_bounded_directory_scan
         );
     }
 }
+
+#[test]
+fn extract_template_variables_stays_in_sync_after_unclosed_or_invalid_double_braces() {
+    assert_eq!(extract_template_variables("{{{target}}}"), vec!["target"]);
+    assert_eq!(
+        extract_template_variables("{{ invalid {{first}} and {{{second:-fallback}}}"),
+        vec!["first", "second"]
+    );
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    write_file(
+        &repo.join(".oms/prompts/braces.md"),
+        "Wrap {{{target}}} with $1",
+    );
+    let res = discover_prompt_templates(&ctx, &PromptTemplateDiscoveryConfig::default());
+    let tpl = find_prompt_template(&res.templates, "braces").expect("braces");
+
+    let rendered = render_prompt_template(tpl, "target=core extra", PromptExpandConfig::default())
+        .expect("render");
+    assert_eq!(rendered.rendered, "Wrap {core} with extra");
+}
+
+#[test]
+fn fuzzy_search_alias_not_in_canonical_name_emits_empty_matched_indices() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    write_file(
+        &repo.join(".oms/prompts/release-notes.md"),
+        "---\naliases: [rn]\n---\nDraft release notes.",
+    );
+    write_file(
+        &repo.join(".oms/prompts/ops/deploy.md"),
+        "Deploy the service.",
+    );
+
+    let res = discover_prompt_templates(&ctx, &PromptTemplateDiscoveryConfig::default());
+
+    let alias_only = fuzzy_search_prompt_templates(&res.templates, "rn", 5);
+    assert_eq!(alias_only.len(), 1);
+    assert_eq!(alias_only[0].name, "release-notes");
+    assert_eq!(alias_only[0].score, 900);
+    assert_eq!(alias_only[0].matched_indices, Vec::<usize>::new());
+
+    let leaf_alias = fuzzy_search_prompt_templates(&res.templates, "deploy", 5);
+    assert_eq!(leaf_alias.len(), 1);
+    assert_eq!(leaf_alias[0].name, "ops:deploy");
+    assert_eq!(leaf_alias[0].score, 900);
+    assert_eq!(leaf_alias[0].matched_indices, vec![4, 5, 6, 7, 8, 9]);
+}

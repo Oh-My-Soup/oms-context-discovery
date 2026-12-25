@@ -317,10 +317,15 @@ fn resolve_confined_include_targets(
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let normalized = trimmed.strip_prefix("~/.ssh/").unwrap_or(trimmed);
+    let mut normalized = trimmed.strip_prefix("~/.ssh/").unwrap_or(trimmed);
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
 
-    // Reject absolute paths and parent traversal fail-closed (`CS-34`).
-    if normalized.starts_with('/')
+    // Reject absolute paths, empty/dot patterns, and parent traversal fail-closed (`CS-34`).
+    if normalized.is_empty()
+        || normalized == "."
+        || normalized.starts_with('/')
         || normalized.starts_with('\\')
         || normalized.starts_with('~')
         || normalized.contains("..")
@@ -385,7 +390,10 @@ fn resolve_confined_include_targets(
 }
 
 fn normalize_confined_ssh_rel(raw: &str) -> Option<String> {
-    let stripped = raw.trim().strip_prefix("./").unwrap_or(raw.trim());
+    let mut stripped = raw.trim();
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
     let components = validate_relative_path(stripped).ok()?;
     if components.is_empty() {
         return None;

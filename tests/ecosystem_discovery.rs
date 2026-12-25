@@ -788,3 +788,250 @@ fn ignores_executable_scripts_and_hooks_across_all_ecosystems() {
     assert_eq!(cmd_names, vec!["valid"]);
     assert_eq!(res.agents.items.len(), 0);
 }
+
+#[test]
+fn redacts_credentialed_urls_embedded_mcp_maps_oauth_redirect_uri_and_mcp_args() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    write_file(
+        &repo.join(".claude/settings.json"),
+        r#"{
+            "url": "https://alice:url-pass-1@api.example.com/v1?key=url-qsec-1",
+            "proxy": "http://proxyuser:proxy-pass-2@proxy.internal:8080",
+            "endpoint": "https://mcp.example.com/sse#token=frag-sec-3",
+            "DATABASE_URL": "postgres://dbadmin:db-pass-4@db.internal:5432/prod?sslmode=require",
+            "clean_url": "https://clean.example.com/v1",
+            "X-Tenant-Key": "top-tenant-secret-5",
+            "CUSTOM_KEY": "top-custom-secret-6",
+            "mcpServers": {
+                "claude-srv": {
+                    "command": "npx",
+                    "args": [
+                        "-y",
+                        "srv-mcp",
+                        "--api-key",
+                        "arg-flag-secret-7",
+                        "--token=arg-eq-secret-8",
+                        "-H",
+                        "X-Custom-Header: arg-hdr-secret-9",
+                        "https://u:arg-url-pass-10@mcp.example.com/sse?key=arg-qsec-11",
+                        "sk-inline-arg-secret-12345678"
+                    ],
+                    "env": {
+                        "PLAIN_CLAUDE_VAR": "claude-env-secret-12",
+                        "CUSTOM_KEY": "claude-env-secret-13"
+                    },
+                    "headers": {
+                        "X-Tenant-Key": "claude-hdr-secret-14",
+                        "X-Plain": "claude-plain-hdr-15"
+                    },
+                    "oauth": {
+                        "clientId": "cli-claude",
+                        "clientSecret": "claude-oauth-sec-16",
+                        "redirectUri": "https://u:redir-pass-17@app.example.com/cb?code=redir-qsec-18"
+                    }
+                }
+            }
+        }"#,
+    );
+    write_file(
+        &repo.join(".codex/config.toml"),
+        r#"
+[mcp_servers.codex_srv]
+command = "node"
+args = ["srv.js", "--secret", "codex-arg-secret-19"]
+
+[mcp_servers.codex_srv.env]
+CODEX_PLAIN_VAR = "codex-env-secret-20"
+
+[mcp_servers.codex_remote]
+url = "https://codexu:codex-url-pass-21@codex.example.com/mcp?api_key=codex-qsec-22"
+
+[mcp_servers.codex_remote.http_headers]
+X-Tenant-Key = "codex-hdr-secret-23"
+X-Custom = "codex-custom-hdr-24"
+"#,
+    );
+    write_file(
+        &repo.join("opencode.json"),
+        r#"{
+            "mcp": {
+                "oc-srv": {
+                    "type": "local",
+                    "command": ["npx", "oc-mcp", "--api-key", "oc-cmd-secret-25"],
+                    "environment": {
+                        "OC_PLAIN_VAR": "oc-env-secret-26"
+                    },
+                    "headers": {
+                        "X-Oc": "oc-hdr-secret-27"
+                    },
+                    "oauth": {
+                        "clientId": "cli-oc",
+                        "redirectUri": "https://u:oc-redir-pass-28@oc.example.com/cb?state=oc-state-29"
+                    }
+                }
+            }
+        }"#,
+    );
+
+    let res = discover_ecosystem(
+        &ctx,
+        &EcosystemDiscoveryConfig {
+            include_user_scopes: false,
+            ..EcosystemDiscoveryConfig::default()
+        },
+    );
+    assert_eq!(res.settings.len(), 3);
+    assert_eq!(res.mcp_servers.items.len(), 4);
+
+    let all_secrets = [
+        "url-pass-1",
+        "url-qsec-1",
+        "proxy-pass-2",
+        "frag-sec-3",
+        "db-pass-4",
+        "top-tenant-secret-5",
+        "top-custom-secret-6",
+        "arg-flag-secret-7",
+        "arg-eq-secret-8",
+        "arg-hdr-secret-9",
+        "arg-url-pass-10",
+        "arg-qsec-11",
+        "sk-inline-arg-secret-12345678",
+        "claude-env-secret-12",
+        "claude-env-secret-13",
+        "claude-hdr-secret-14",
+        "claude-plain-hdr-15",
+        "claude-oauth-sec-16",
+        "redir-pass-17",
+        "redir-qsec-18",
+        "codex-arg-secret-19",
+        "codex-env-secret-20",
+        "codex-url-pass-21",
+        "codex-qsec-22",
+        "codex-hdr-secret-23",
+        "codex-custom-hdr-24",
+        "oc-cmd-secret-25",
+        "oc-env-secret-26",
+        "oc-hdr-secret-27",
+        "oc-redir-pass-28",
+        "oc-state-29",
+    ];
+
+    for setting in &res.settings {
+        let json_str = serde_json::to_string(&setting.redacted_data).expect("serialize");
+        let debug_str = format!("{setting:?}");
+        for secret in all_secrets {
+            assert!(
+                !json_str.contains(secret),
+                "settings JSON leaked `{secret}` in {}",
+                setting.source.display_path
+            );
+            assert!(
+                !debug_str.contains(secret),
+                "settings Debug leaked `{secret}` in {}",
+                setting.source.display_path
+            );
+        }
+    }
+
+    // Verify clean URL and map keys are preserved alongside `[REDACTED]` values.
+    let claude_settings = res
+        .settings
+        .iter()
+        .find(|entry| entry.source.ecosystem == DiscoveryEcosystem::Claude)
+        .expect("claude settings");
+    assert_eq!(
+        claude_settings.redacted_data["clean_url"].as_str(),
+        Some("https://clean.example.com/v1")
+    );
+    assert_eq!(
+        claude_settings.redacted_data["mcpServers"]["claude-srv"]["env"]["PLAIN_CLAUDE_VAR"]
+            .as_str(),
+        Some(REDACTED_SECRET_SENTINEL)
+    );
+    assert_eq!(
+        claude_settings.redacted_data["mcpServers"]["claude-srv"]["headers"]["X-Plain"].as_str(),
+        Some(REDACTED_SECRET_SENTINEL)
+    );
+
+    for server in &res.mcp_servers.items {
+        let debug_str = format!("{server:?}");
+        let display_str = format!("{server}");
+        for secret in all_secrets {
+            assert!(
+                !debug_str.contains(secret),
+                "McpServerDescriptor Debug leaked `{secret}` for `{}`",
+                server.name
+            );
+            assert!(
+                !display_str.contains(secret),
+                "McpServerDescriptor Display leaked `{secret}` for `{}`",
+                server.name
+            );
+        }
+    }
+}
+
+#[test]
+fn discover_ecosystem_scans_codex_and_opencode_prompts_once_without_duplicate_warnings() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    write_file(
+        &repo.join(".codex/prompts/codex-bad.md"),
+        "---\ncodex malformed frontmatter line\n---\nCodex prompt body.",
+    );
+    write_file(
+        &repo.join(".opencode/prompts/oc-bad.md"),
+        "---\nopencode malformed frontmatter line\n---\nOpenCode prompt body.",
+    );
+
+    let res = discover_ecosystem(
+        &ctx,
+        &EcosystemDiscoveryConfig {
+            include_user_scopes: false,
+            ..EcosystemDiscoveryConfig::default()
+        },
+    );
+
+    let prompt_names: Vec<&str> = res
+        .prompts
+        .items
+        .iter()
+        .map(|tpl| tpl.name.as_str())
+        .collect();
+    assert!(prompt_names.contains(&"codex-bad"));
+    assert!(prompt_names.contains(&"oc-bad"));
+
+    let codex_warns = res
+        .warnings
+        .iter()
+        .filter(|warn| warn.contains("codex malformed frontmatter line"))
+        .count();
+    let oc_warns = res
+        .warnings
+        .iter()
+        .filter(|warn| warn.contains("opencode malformed frontmatter line"))
+        .count();
+    assert_eq!(codex_warns, 1, "codex prompt warning must not duplicate");
+    assert_eq!(oc_warns, 1, "opencode prompt warning must not duplicate");
+
+    // Standalone providers still populate `.prompts`.
+    let codex_standalone =
+        discover_codex_ecosystem(&ctx, false, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_DIR_ENTRIES);
+    assert_eq!(codex_standalone.prompts.len(), 1);
+    let oc_standalone = discover_opencode_ecosystem(
+        &ctx,
+        false,
+        None,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    assert_eq!(oc_standalone.prompts.len(), 1);
+}

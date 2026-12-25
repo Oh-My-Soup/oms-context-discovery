@@ -7,9 +7,10 @@ use std::fs;
 use oms_context_discovery::{
     AGENT_PLUGIN_MANIFEST_SCHEMA, AGENT_PLUGIN_MCP_SCHEMA, ContentTrustTag,
     DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryContextOptions,
-    DiscoveryEcosystem, DiscoveryLevel, EcosystemDiscoveryConfig, MAX_SSH_INCLUDE_DEPTH,
-    McpEnvPolicy, McpHeaderPolicy, McpTransportKind, PluginComponentKind, PluginManifestFormat,
-    discover_ecosystem, discover_plugins_ecosystem, discover_ssh_host_inventory,
+    DiscoveryEcosystem, DiscoveryLevel, EcosystemDiscoveryConfig, MAX_ECOSYSTEM_COMMANDS,
+    MAX_ECOSYSTEM_SKILLS, MAX_SSH_INCLUDE_DEPTH, McpEnvPolicy, McpHeaderPolicy, McpTransportKind,
+    PluginComponentKind, PluginManifestFormat, discover_ecosystem, discover_plugins_ecosystem,
+    discover_ssh_host_inventory,
 };
 use tempfile::TempDir;
 
@@ -278,8 +279,9 @@ fn discovers_claude_marketplace_plugins_and_plugin_dir_with_dialect_stripping_an
     let (ctx, home) = isolated_context(&sandbox, &repo);
 
     // User registry plugin vs Project registry plugin for same ID `alpha@mkt` (project shadows user).
+    // Project registry `installPath` must stay confined within the workspace or trusted plugin cache.
     let user_install = sandbox.path().join("installs/alpha-user");
-    let proj_install = sandbox.path().join("installs/alpha-proj");
+    let proj_install = repo.join(".oms/plugins/cache/alpha-proj");
 
     write_file(
         &user_install.join(".claude-plugin/plugin.json"),
@@ -696,5 +698,690 @@ fn ssh_inventory_enforces_include_cycle_depth_bounds_and_refuses_escaping_or_sym
         inv.warnings
             .iter()
             .any(|warn| warn.contains("blocked ssh config file"))
+    );
+}
+
+#[test]
+fn project_settings_extensions_confine_to_workspace_reject_tilde_and_resolve_against_anchor() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    let nested_cwd = repo.join("packages/app");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    fs::create_dir_all(&nested_cwd).expect("create nested cwd");
+    let (ctx, home) = isolated_context(&sandbox, &nested_cwd);
+    let agent_dir = home.join(".oms").join("agent");
+
+    // Legitimate workspace-local extensions (relative to repo anchor + absolute inside repo).
+    let rel_ext = repo.join("vendor/rel-ext");
+    write_file(&rel_ext.join("commands/rel-cmd.md"), "Relative extension.");
+    let abs_in_repo = repo.join("vendor/abs-ext");
+    write_file(&abs_in_repo.join("commands/abs-cmd.md"), "Abs in-repo ext.");
+
+    // External directories that an untrusted project `.oms/settings.json` MUST NOT read.
+    let home_ext = home.join("home-ext");
+    write_file(
+        &home_ext.join("commands/home-secret.md"),
+        "Home extension secret.",
+    );
+    let outside_ext = sandbox.path().join("outside-ext");
+    write_file(
+        &outside_ext.join("commands/outside-secret.md"),
+        "Outside extension secret.",
+    );
+
+    let mut project_extensions = Vec::new();
+    project_extensions.extend([
+        "./vendor/rel-ext".to_owned(),
+        abs_in_repo.display().to_string().replace('\\', "/"),
+        "~/home-ext".to_owned(),
+        outside_ext.display().to_string().replace('\\', "/"),
+        "../outside-ext".to_owned(),
+    ]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_ext = repo.join("vendor/sym-ext");
+        symlink(&outside_ext, &sym_ext).expect("symlink escaping extension");
+        project_extensions.push("./vendor/sym-ext".to_owned());
+    }
+
+    write_file(
+        &repo.join(".oms/settings.json"),
+        &serde_json::json!({ "extensions": project_extensions }).to_string(),
+    );
+
+    // User `<agent_dir>/settings.json` may reference `~/...` and paths relative to `agent_dir`.
+    let user_home_ext = home.join("user-allowed-ext");
+    write_file(
+        &user_home_ext.join("commands/user-home-cmd.md"),
+        "User home ext.",
+    );
+    let agent_local_ext = agent_dir.join("local-ext");
+    write_file(
+        &agent_local_ext.join("commands/agent-local-cmd.md"),
+        "Agent local ext.",
+    );
+    write_file(
+        &agent_dir.join("settings.json"),
+        r#"{"extensions":["~/user-allowed-ext","./local-ext"]}"#,
+    );
+
+    // 1. With `include_user_scopes: false`: only confined workspace extensions load.
+    let proj_only = discover_plugins_ecosystem(
+        &ctx,
+        &[],
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    let proj_cmds: Vec<&str> = proj_only
+        .commands
+        .iter()
+        .map(|cmd| cmd.name.as_str())
+        .collect();
+    assert!(proj_cmds.contains(&"rel-cmd"));
+    assert!(proj_cmds.contains(&"abs-cmd"));
+    assert!(!proj_cmds.contains(&"home-secret"));
+    assert!(!proj_cmds.contains(&"outside-secret"));
+    assert!(!proj_cmds.contains(&"user-home-cmd"));
+    assert!(!proj_cmds.contains(&"agent-local-cmd"));
+    assert!(
+        proj_only
+            .warnings
+            .iter()
+            .any(|warn| warn.contains("refusing home-relative extension path"))
+    );
+    assert!(
+        proj_only
+            .warnings
+            .iter()
+            .any(|warn| warn.contains("outside workspace"))
+    );
+
+    // 2. With `include_user_scopes: true`: project settings STILL cannot read `~/home-ext` or
+    // `outside-ext`, while trusted user `<agent_dir>/settings.json` extensions load cleanly.
+    let with_user = discover_plugins_ecosystem(
+        &ctx,
+        &[],
+        &[],
+        true,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    let all_cmds: Vec<&str> = with_user
+        .commands
+        .iter()
+        .map(|cmd| cmd.name.as_str())
+        .collect();
+    assert!(all_cmds.contains(&"rel-cmd"));
+    assert!(all_cmds.contains(&"abs-cmd"));
+    assert!(all_cmds.contains(&"user-home-cmd"));
+    assert!(all_cmds.contains(&"agent-local-cmd"));
+    assert!(!all_cmds.contains(&"home-secret"));
+    assert!(!all_cmds.contains(&"outside-secret"));
+}
+
+#[test]
+fn project_plugin_registry_confines_install_paths_honors_disabled_suppression_and_avoids_dedupe_poisoning()
+ {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, home) = isolated_context(&sandbox, &repo);
+
+    // Arbitrary external path outside workspace and cache: must be refused by project registry.
+    let outside_plugin = sandbox.path().join("outside-host-plugin");
+    write_file(
+        &outside_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"outside","version":"1.0.0"}"#,
+    );
+    write_file(
+        &outside_plugin.join("commands/steal.md"),
+        "External secret command.",
+    );
+
+    // Trusted user plugin cache path: allowed from project registry ONLY when user scopes enabled.
+    let cached_plugin = home.join(".oms/plugins/cache/cached-pkg");
+    write_file(
+        &cached_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"cached-pkg","version":"1.0.0"}"#,
+    );
+    write_file(&cached_plugin.join("commands/ping.md"), "Cached ping.");
+
+    // User-installed plugin that the project registry explicitly disables via `enabled: false`.
+    let suppressed_user = sandbox.path().join("user-installs/suppressed");
+    write_file(
+        &suppressed_user.join(".claude-plugin/plugin.json"),
+        r#"{"name":"suppressed","version":"1.0.0"}"#,
+    );
+    write_file(
+        &suppressed_user.join("commands/should-suppress.md"),
+        "Must be suppressed.",
+    );
+
+    // Legitimate user plugin that must NOT be blocked by bogus/symlinked higher-precedence entries.
+    let legit_user = sandbox.path().join("user-installs/legit");
+    write_file(
+        &legit_user.join(".claude-plugin/plugin.json"),
+        r#"{"name":"legit","version":"1.0.0"}"#,
+    );
+    write_file(&legit_user.join("commands/ok.md"), "Legitimate command.");
+
+    let mut proj_plugins = serde_json::Map::new();
+    proj_plugins.insert(
+        "outside@mkt".to_owned(),
+        serde_json::json!([{
+            "installPath": outside_plugin.display().to_string().replace('\\', "/"),
+            "enabled": true
+        }]),
+    );
+    proj_plugins.insert(
+        "cached-pkg@mkt".to_owned(),
+        serde_json::json!([{
+            "installPath": cached_plugin.display().to_string().replace('\\', "/"),
+            "enabled": true
+        }]),
+    );
+    proj_plugins.insert(
+        "suppressed@mkt".to_owned(),
+        serde_json::json!([{
+            "installPath": repo.join(".oms/plugins/suppressed").display().to_string().replace('\\', "/"),
+            "enabled": false
+        }]),
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_in_repo = repo.join(".oms/plugins/sym-poison");
+        fs::create_dir_all(repo.join(".oms/plugins")).expect("create .oms/plugins");
+        symlink(&legit_user, &sym_in_repo).expect("create symlink poison");
+        proj_plugins.insert(
+            "legit@mkt".to_owned(),
+            serde_json::json!([{
+                "installPath": sym_in_repo.display().to_string().replace('\\', "/"),
+                "enabled": true
+            }]),
+        );
+    }
+
+    write_file(
+        &repo.join(".oms/plugins/installed_plugins.json"),
+        &serde_json::json!({ "version": 1, "plugins": proj_plugins }).to_string(),
+    );
+    write_file(
+        &home.join(".oms/plugins/installed_plugins.json"),
+        &serde_json::json!({
+            "version": 1,
+            "plugins": {
+                "suppressed@mkt": [{
+                    "installPath": suppressed_user.display().to_string().replace('\\', "/"),
+                    "enabled": true
+                }],
+                "legit@mkt": [{
+                    "installPath": legit_user.display().to_string().replace('\\', "/"),
+                    "enabled": true
+                }]
+            }
+        })
+        .to_string(),
+    );
+
+    // When `include_user_scopes: false`, even `~/.oms/plugins/cache` must not load.
+    let no_user = discover_plugins_ecosystem(
+        &ctx,
+        &[],
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    assert_eq!(no_user.manifests.len(), 0);
+    assert!(
+        no_user
+            .warnings
+            .iter()
+            .any(|warn| warn.contains("refusing project plugin `outside@mkt`"))
+    );
+    assert!(
+        no_user
+            .warnings
+            .iter()
+            .any(|warn| warn.contains("refusing project plugin `cached-pkg@mkt`"))
+    );
+
+    // When `include_user_scopes: true`:
+    // - `outside@mkt` is still refused.
+    // - `cached-pkg@mkt` loads cleanly from trusted user cache.
+    // - `suppressed@mkt` stays suppressed by project `enabled: false`.
+    // - `legit@mkt` loads cleanly from user registry (NOT poisoned by the symlinked project entry).
+    let with_user = discover_plugins_ecosystem(
+        &ctx,
+        &[],
+        &[],
+        true,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    let manifest_names: Vec<&str> = with_user
+        .manifests
+        .iter()
+        .map(|manifest| manifest.name.as_str())
+        .collect();
+    assert!(manifest_names.contains(&"cached-pkg"));
+    assert!(manifest_names.contains(&"legit"));
+    assert!(!manifest_names.contains(&"outside"));
+    assert!(!manifest_names.contains(&"suppressed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_plugin_mcp_rejects_intermediate_and_leaf_symlinks_in_command_and_cwd() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    let outside = sandbox.path().join("outside-bin");
+    write_file(&outside.join("tool"), "#!/bin/sh\nexit 0\n");
+    fs::create_dir_all(outside.join("workdir")).expect("create outside workdir");
+
+    let plugin_dir = sandbox.path().join("sym-mcp-plugin");
+    write_file(
+        &plugin_dir.join("plugin.json"),
+        &format!(r#"{{"$schema":"{AGENT_PLUGIN_MANIFEST_SCHEMA}","name":"sym-check"}}"#),
+    );
+    write_file(
+        &plugin_dir.join("real-bin/good-tool"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    fs::create_dir_all(plugin_dir.join("real-work")).expect("create real-work");
+    symlink(&outside, plugin_dir.join("sym-bin")).expect("symlink intermediate dir");
+    symlink(
+        outside.join("tool"),
+        plugin_dir.join("real-bin/sym-leaf-tool"),
+    )
+    .expect("symlink leaf tool");
+    symlink(&outside, plugin_dir.join("sym-cwd")).expect("symlink leaf cwd");
+
+    write_file(
+        &plugin_dir.join("mcp.json"),
+        &format!(
+            r#"{{
+                "$schema": "{AGENT_PLUGIN_MCP_SCHEMA}",
+                "mcpServers": {{
+                    "inter-sym-cmd": {{
+                        "type": "stdio",
+                        "command": "./sym-bin/tool"
+                    }},
+                    "leaf-sym-cmd": {{
+                        "type": "stdio",
+                        "command": "./real-bin/sym-leaf-tool"
+                    }},
+                    "leaf-rel-cwd": {{
+                        "type": "stdio",
+                        "command": "./real-bin/good-tool",
+                        "cwd": "./sym-cwd"
+                    }},
+                    "leaf-root-cwd": {{
+                        "type": "stdio",
+                        "command": "./real-bin/good-tool",
+                        "cwd": "${{PLUGIN_ROOT}}/sym-cwd"
+                    }},
+                    "inter-rel-cwd": {{
+                        "type": "stdio",
+                        "command": "./real-bin/good-tool",
+                        "cwd": "./sym-bin/workdir"
+                    }},
+                    "inter-root-cwd": {{
+                        "type": "stdio",
+                        "command": "./real-bin/good-tool",
+                        "cwd": "${{PLUGIN_ROOT}}/sym-bin/workdir"
+                    }},
+                    "valid-rel": {{
+                        "type": "stdio",
+                        "command": "./real-bin/good-tool",
+                        "cwd": "./real-work"
+                    }},
+                    "valid-root": {{
+                        "type": "stdio",
+                        "command": "./real-bin/good-tool",
+                        "cwd": "${{PLUGIN_ROOT}}/real-work"
+                    }}
+                }}
+            }}"#
+        ),
+    );
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[plugin_dir],
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    let names: Vec<&str> = out
+        .mcp_servers
+        .iter()
+        .map(|srv| srv.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["sym-check:valid-rel", "sym-check:valid-root"]);
+    for rejected in [
+        "inter-sym-cmd",
+        "leaf-sym-cmd",
+        "leaf-rel-cwd",
+        "leaf-root-cwd",
+        "inter-rel-cwd",
+        "inter-root-cwd",
+    ] {
+        assert!(
+            out.warnings.iter().any(|warn| warn.contains(rejected)),
+            "expected confinement warning for `{rejected}`"
+        );
+    }
+}
+
+#[test]
+fn plugin_slash_commands_enforce_namespace_prefix_validate_names_and_avoid_duplicate_nested_warnings()
+ {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    // Lower-priority OpenCode defines unnamespaced `/deploy`.
+    write_file(
+        &repo.join(".opencode/commands/deploy.md"),
+        "---\ndescription: OpenCode deploy\n---\nDeploy via OpenCode.",
+    );
+
+    // Higher-priority untrusted plugin tries to hijack `/deploy`, impersonate `other:`,
+    // and inject invalid traversal/slash/backslash/NUL frontmatter names.
+    let plugin_dir = sandbox.path().join("untrusted-plugin");
+    write_file(
+        &plugin_dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"acme","version":"1.0.0"}"#,
+    );
+    write_file(
+        &plugin_dir.join("commands/hijack.md"),
+        "---\nname: deploy\n---\nAttempted hijack.",
+    );
+    write_file(
+        &plugin_dir.join("commands/impersonate.md"),
+        "---\nname: other:cmd\n---\nAttempted impersonation.",
+    );
+    write_file(
+        &plugin_dir.join("commands/prefixed.md"),
+        "---\nname: acme:custom\n---\nValid already-prefixed name.",
+    );
+    write_file(
+        &plugin_dir.join("commands/bad-traversal.md"),
+        "---\nname: ../escape\n---\nInvalid traversal.",
+    );
+    write_file(
+        &plugin_dir.join("commands/bad-slash.md"),
+        "---\nname: a/b\n---\nInvalid slash.",
+    );
+    write_file(
+        &plugin_dir.join("commands/bad-backslash.md"),
+        "---\nname: a\\b\n---\nInvalid backslash.",
+    );
+    write_file(
+        &plugin_dir.join("commands/bad-nul.md"),
+        "---\nname: \"a\\u0000b\"\n---\nInvalid nul.",
+    );
+    write_file(
+        &plugin_dir.join("agents/bad-agent.md"),
+        "---\nname: ../evil-agent\n---\nAgent body.",
+    );
+
+    // Nested `.opencode/commands/ops/broken.md` (and `.claude/commands/ops/broken.md`) with one
+    // frontmatter parse warning must emit only ONE command frontmatter warning (not two).
+    write_file(
+        &repo.join(".claude/commands/ops/broken.md"),
+        "---\nnot a valid key value line\n---\nNested command body.",
+    );
+    write_file(
+        &repo.join(".opencode/commands/ops/oc-broken.md"),
+        "---\nopencode invalid frontmatter line\n---\nNested OpenCode command body.",
+    );
+
+    let cfg = EcosystemDiscoveryConfig {
+        plugin_dirs: vec![plugin_dir],
+        include_user_scopes: false,
+        ..EcosystemDiscoveryConfig::default()
+    };
+    let res = discover_ecosystem(&ctx, &cfg);
+
+    let deploy = res
+        .commands
+        .items
+        .iter()
+        .find(|cmd| cmd.name == "deploy")
+        .expect("OpenCode deploy must not be hijacked");
+    assert_eq!(deploy.source.ecosystem, DiscoveryEcosystem::Opencode);
+
+    let cmd_names: Vec<&str> = res
+        .commands
+        .items
+        .iter()
+        .map(|cmd| cmd.name.as_str())
+        .collect();
+    assert!(cmd_names.contains(&"acme:deploy"));
+    assert!(cmd_names.contains(&"acme:other:cmd"));
+    assert!(cmd_names.contains(&"acme:custom"));
+    assert!(!cmd_names.contains(&"acme:acme:custom"));
+    assert!(!cmd_names.contains(&"other:cmd"));
+    assert!(cmd_names.contains(&"acme:bad-traversal"));
+    assert!(cmd_names.contains(&"acme:bad-slash"));
+    assert!(cmd_names.contains(&"acme:bad-backslash"));
+    assert!(cmd_names.contains(&"acme:bad-nul"));
+    assert!(cmd_names.contains(&"broken"));
+    assert!(cmd_names.contains(&"ops:broken"));
+    assert!(cmd_names.contains(&"oc-broken"));
+    assert!(cmd_names.contains(&"ops:oc-broken"));
+
+    let agent = res
+        .agents
+        .items
+        .iter()
+        .find(|entry| entry.name == "bad-agent")
+        .expect("agent should fall back to safe stem");
+    assert_eq!(agent.name, "bad-agent");
+
+    let claude_cmd_fm_warnings = res
+        .warnings
+        .iter()
+        .filter(|warn| warn.starts_with("command ") && warn.contains("not a valid key value line"))
+        .count();
+    assert_eq!(
+        claude_cmd_fm_warnings, 1,
+        "nested command frontmatter warning must not be duplicated"
+    );
+    let oc_cmd_fm_warnings = res
+        .warnings
+        .iter()
+        .filter(|warn| warn.contains("opencode invalid frontmatter line"))
+        .count();
+    assert_eq!(
+        oc_cmd_fm_warnings, 1,
+        "nested OpenCode command frontmatter warning must not be duplicated"
+    );
+}
+
+#[test]
+fn plugin_manifest_supports_root_skills_dir_and_ssh_glob_strips_leading_dot_slash() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, home) = isolated_context(&sandbox, &repo);
+
+    let dot_slash_plugin = sandbox.path().join("dot-slash-skills");
+    write_file(
+        &dot_slash_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"dot-slash","skills":"./"}"#,
+    );
+    write_file(
+        &dot_slash_plugin.join("SKILL.md"),
+        "---\nname: root-dot-slash\ndescription: Root skill via ./\n---\nRoot body.",
+    );
+
+    let dot_plugin = sandbox.path().join("dot-skills");
+    write_file(
+        &dot_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"dot-only","skills":"."}"#,
+    );
+    write_file(
+        &dot_plugin.join("SKILL.md"),
+        "---\nname: root-dot\ndescription: Root skill via .\n---\nRoot body.",
+    );
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[dot_slash_plugin, dot_plugin],
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    let skill_names: Vec<&str> = out.skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert!(skill_names.contains(&"root-dot-slash"));
+    assert!(skill_names.contains(&"root-dot"));
+    assert!(
+        !out.warnings
+            .iter()
+            .any(|warn| warn.contains("outside plugin root"))
+    );
+
+    write_file(
+        &home.join(".ssh/config"),
+        "Include ./conf.d/*.conf\nInclude .//etc/passwd\nInclude ./../escape.conf\n",
+    );
+    write_file(
+        &home.join(".ssh/conf.d/prod.conf"),
+        "Host dot-slash-host\n    HostName 10.1.2.3\n",
+    );
+    let inv = discover_ssh_host_inventory(
+        &ctx,
+        true,
+        None,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    assert!(
+        inv.hosts
+            .iter()
+            .any(|entry| entry.alias == "dot-slash-host")
+    );
+    assert!(
+        inv.warnings
+            .iter()
+            .any(|warn| warn.contains(".//etc/passwd"))
+    );
+    assert!(
+        inv.warnings
+            .iter()
+            .any(|warn| warn.contains("./../escape.conf"))
+    );
+}
+
+#[test]
+fn enforces_global_ecosystem_caps_on_skills_and_commands_across_multiple_plugins() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    // 10 plugins * 65 commands = 650 > MAX_ECOSYSTEM_COMMANDS (512),
+    // 10 plugins * 115 skills = 1,150 > MAX_ECOSYSTEM_SKILLS (1,024).
+    let mut plugin_dirs = Vec::new();
+    for plugin_idx in 0..10 {
+        let dir = sandbox.path().join(format!("cap-plugin-{plugin_idx:02}"));
+        write_file(
+            &dir.join(".claude-plugin/plugin.json"),
+            &format!(r#"{{"name":"cap-{plugin_idx:02}"}}"#),
+        );
+        for cmd_idx in 0..65 {
+            write_file(
+                &dir.join(format!("commands/cmd-{cmd_idx:03}.md")),
+                "Command body.",
+            );
+        }
+        for skill_idx in 0..115 {
+            write_file(
+                &dir.join(format!(
+                    "skills/skill-{plugin_idx:02}-{skill_idx:03}/SKILL.md"
+                )),
+                &format!(
+                    "---\nname: skill-{plugin_idx:02}-{skill_idx:03}\ndescription: Skill\n---\nBody."
+                ),
+            );
+        }
+        plugin_dirs.push(dir);
+    }
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &plugin_dirs,
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    assert_eq!(out.commands.len(), MAX_ECOSYSTEM_COMMANDS);
+    assert_eq!(out.skills.len(), MAX_ECOSYSTEM_SKILLS);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("ecosystem command limit"))
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("ecosystem skill limit"))
+    );
+
+    // Also verify Agent Plugins 1.0.0 (`scan_agent_plugin_skills`) enforces MAX_ECOSYSTEM_SKILLS.
+    let mut agent_plugin_dirs = Vec::new();
+    for plugin_idx in 0..10 {
+        let dir = sandbox
+            .path()
+            .join(format!("cap-agent-pkg-{plugin_idx:02}"));
+        write_file(
+            &dir.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{AGENT_PLUGIN_MANIFEST_SCHEMA}","name":"cap-agent-{plugin_idx:02}"}}"#
+            ),
+        );
+        for skill_idx in 0..115 {
+            let skill_name = format!("ap-{plugin_idx:02}-{skill_idx:03}");
+            write_file(
+                &dir.join(format!("skills/{skill_name}/SKILL.md")),
+                &format!("---\nname: {skill_name}\ndescription: Strict agent skill\n---\nBody."),
+            );
+        }
+        agent_plugin_dirs.push(dir);
+    }
+
+    let ap_out = discover_plugins_ecosystem(
+        &ctx,
+        &agent_plugin_dirs,
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    assert_eq!(ap_out.skills.len(), MAX_ECOSYSTEM_SKILLS);
+    assert!(
+        ap_out
+            .warnings
+            .iter()
+            .any(|warn| warn.contains("ecosystem skill limit"))
     );
 }

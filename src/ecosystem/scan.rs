@@ -1,16 +1,19 @@
 //! Shared confined filesystem scanners for instructions, skills, declarative Markdown commands,
 //! and declarative Markdown agent definitions across ecosystems (`CS-37`, `CS-48`, `CS-85`, `R16`).
 
+mod agents;
+
 use std::path::{Path, PathBuf};
 
 use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig};
 
+pub(crate) use self::agents::scan_agents_dir;
 use crate::{
     ecosystem::types::{
-        DeclarativeSettingsDescriptor, DiscoveredAgentDescriptor, DiscoveredCommandEntry,
-        DiscoveredInstruction, DiscoveredSkillEntry, DiscoveryEcosystem, DiscoverySource,
-        MAX_ECOSYSTEM_AGENTS, MAX_ECOSYSTEM_INSTRUCTIONS, redact_json_value,
+        DeclarativeSettingsDescriptor, DiscoveredCommandEntry, DiscoveredInstruction,
+        DiscoveredSkillEntry, DiscoveryEcosystem, DiscoverySource, MAX_ECOSYSTEM_COMMANDS,
+        MAX_ECOSYSTEM_INSTRUCTIONS, MAX_ECOSYSTEM_SKILLS, redact_json_value,
     },
     frontmatter::{FrontmatterValue, parse_frontmatter},
     fs_utils::{
@@ -106,7 +109,7 @@ pub(crate) fn scan_single_instruction_file(
                 .get("name")
                 .and_then(FrontmatterValue::as_str)
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .filter(|value| is_valid_descriptor_name(value))
                 .unwrap_or(default_name)
                 .to_owned();
             let apply_to = parsed
@@ -137,6 +140,9 @@ pub(crate) fn scan_instructions_dir(
     out: &mut Vec<DiscoveredInstruction>,
     warnings: &mut Vec<String>,
 ) {
+    if out.len() >= MAX_ECOSYSTEM_INSTRUCTIONS {
+        return;
+    }
     let display_dir = join_fs_rel(spec.anchor_dir, rel_dir);
     let walk_cfg = WalkConfig {
         max_depth: MAX_DESCRIPTOR_WALK_DEPTH,
@@ -213,6 +219,9 @@ pub(crate) fn scan_ecosystem_skills_dir(
     out: &mut Vec<DiscoveredSkillEntry>,
     warnings: &mut Vec<String>,
 ) {
+    if out.len() >= MAX_ECOSYSTEM_SKILLS {
+        return;
+    }
     let display_dir = join_fs_rel(spec.anchor_dir, rel_dir);
     let entries = match list_confined_subdir(safe_anchor, rel_dir, spec.limits.max_entries_per_dir)
     {
@@ -236,7 +245,7 @@ pub(crate) fn scan_ecosystem_skills_dir(
         }
     };
 
-    if opts.include_self {
+    if opts.include_self && out.len() < MAX_ECOSYSTEM_SKILLS {
         load_ecosystem_skill_entry(
             safe_anchor,
             spec,
@@ -249,6 +258,12 @@ pub(crate) fn scan_ecosystem_skills_dir(
     }
 
     for entry in entries {
+        if out.len() >= MAX_ECOSYSTEM_SKILLS {
+            warnings.push(format!(
+                "ecosystem skill limit ({MAX_ECOSYSTEM_SKILLS}) reached; skipping remaining skills"
+            ));
+            break;
+        }
         if entry.name.starts_with('.') {
             continue;
         }
@@ -284,6 +299,9 @@ fn load_ecosystem_skill_entry(
     out: &mut Vec<DiscoveredSkillEntry>,
     warnings: &mut Vec<String>,
 ) {
+    if out.len() >= MAX_ECOSYSTEM_SKILLS {
+        return;
+    }
     let skill_dir = join_fs_rel(spec.anchor_dir, skill_rel_dir);
     let skill_file_rel = join_rel_path(skill_rel_dir, "SKILL.md");
     let skill_file = skill_dir.join("SKILL.md");
@@ -406,6 +424,9 @@ pub(crate) fn scan_ecosystem_commands_dir(
     out: &mut Vec<DiscoveredCommandEntry>,
     warnings: &mut Vec<String>,
 ) {
+    if out.len() >= MAX_ECOSYSTEM_COMMANDS {
+        return;
+    }
     let display_dir = join_fs_rel(spec.anchor_dir, rel_dir);
     let walk_cfg = WalkConfig {
         max_depth: if opts.recursive {
@@ -458,6 +479,16 @@ pub(crate) fn scan_ecosystem_commands_dir(
     let mut root_entries = Vec::new();
     let mut nested_entries = Vec::new();
     for entry_rel in md_paths {
+        let planned = out
+            .len()
+            .saturating_add(root_entries.len())
+            .saturating_add(nested_entries.len());
+        if planned >= MAX_ECOSYSTEM_COMMANDS {
+            warnings.push(format!(
+                "ecosystem command limit ({MAX_ECOSYSTEM_COMMANDS}) reached; skipping remaining commands"
+            ));
+            break;
+        }
         let Some(without_ext) = strip_markdown_extension(&entry_rel) else {
             continue;
         };
@@ -493,12 +524,12 @@ pub(crate) fn scan_ecosystem_commands_dir(
     }
 
     for (raw_name, content, file_path) in root_entries {
-        let final_name = match opts.name_prefix {
-            Some(prefix) => format!("{prefix}:{raw_name}"),
-            None => raw_name,
-        };
+        if out.len() >= MAX_ECOSYSTEM_COMMANDS {
+            break;
+        }
         out.push(build_command_entry(
-            &final_name,
+            &raw_name,
+            opts.name_prefix,
             &content,
             spec.build_source(file_path),
             opts.plugin_root_sub,
@@ -507,52 +538,70 @@ pub(crate) fn scan_ecosystem_commands_dir(
     }
 
     for (leaf, alias, content, file_path) in nested_entries {
-        let leaf_name = match opts.name_prefix {
-            Some(prefix) => format!("{prefix}:{leaf}"),
-            None => leaf,
-        };
-        let alias_name = match opts.name_prefix {
-            Some(prefix) => format!("{prefix}:{alias}"),
-            None => alias,
-        };
-        out.push(build_command_entry(
-            &leaf_name,
-            &content,
-            spec.build_source(file_path.clone()),
-            opts.plugin_root_sub,
-            warnings,
-        ));
-        let mut aliased = build_command_entry(
-            &alias_name,
+        if out.len() >= MAX_ECOSYSTEM_COMMANDS {
+            break;
+        }
+        let primary = build_command_entry(
+            &leaf,
+            opts.name_prefix,
             &content,
             spec.build_source(file_path),
             opts.plugin_root_sub,
             warnings,
         );
-        aliased.name = alias_name;
-        out.push(aliased);
+        let alias_name = apply_command_name_prefix(&alias, opts.name_prefix);
+        let needs_alias = primary.name != alias_name;
+        if needs_alias {
+            let mut aliased = primary.clone();
+            aliased.name = alias_name;
+            out.push(primary);
+            if out.len() < MAX_ECOSYSTEM_COMMANDS {
+                out.push(aliased);
+            }
+        } else {
+            out.push(primary);
+        }
     }
 }
 
-pub(crate) fn build_command_entry(
-    fallback_name: &str,
+fn build_command_entry(
+    fallback_stem: &str,
+    name_prefix: Option<&str>,
     raw_content: &str,
     source: DiscoverySource,
     plugin_root_sub: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> DiscoveredCommandEntry {
+    let fallback_display = apply_command_name_prefix(fallback_stem, name_prefix);
     let parsed = parse_frontmatter(raw_content);
     for fm_warning in parsed.warnings {
-        warnings.push(format!("command `{fallback_name}`: {fm_warning}"));
+        warnings.push(format!("command `{fallback_display}`: {fm_warning}"));
     }
-    let name = parsed
+    let chosen_raw = match parsed
         .fields
         .get("name")
         .and_then(FrontmatterValue::as_str)
         .map(str::trim)
-        .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
-        .unwrap_or(fallback_name)
-        .to_owned();
+        .filter(|value| !value.is_empty())
+    {
+        Some(fm_name) => {
+            let suffix_non_empty = name_prefix.is_none_or(|prefix| {
+                fm_name
+                    .strip_prefix(&format!("{prefix}:"))
+                    .is_none_or(|rest| !rest.is_empty())
+            });
+            if is_valid_command_or_agent_name(fm_name) && suffix_non_empty {
+                fm_name
+            } else {
+                warnings.push(format!(
+                    "command `{fallback_display}`: ignoring invalid frontmatter `name` `{fm_name}`"
+                ));
+                fallback_stem
+            }
+        }
+        None => fallback_stem,
+    };
+    let name = apply_command_name_prefix(chosen_raw, name_prefix);
     let body = match plugin_root_sub {
         Some(root_str) => substitute_plugin_root_vars(&parsed.body, root_str),
         None => parsed.body,
@@ -585,192 +634,6 @@ pub(crate) fn build_command_entry(
         content_digest,
         source,
     }
-}
-
-/// Scan declarative Markdown agent definitions inside `rel_dir` beneath `safe_anchor`.
-pub(crate) fn scan_agents_dir(
-    safe_anchor: &SafeDir,
-    spec: &SourceSpec<'_>,
-    rel_dir: &str,
-    strip_claude_model_dialect: bool,
-    plugin_root_sub: Option<&str>,
-    out: &mut Vec<DiscoveredAgentDescriptor>,
-    warnings: &mut Vec<String>,
-) {
-    let display_dir = join_fs_rel(spec.anchor_dir, rel_dir);
-    let walk_cfg = WalkConfig {
-        max_depth: MAX_DESCRIPTOR_WALK_DEPTH,
-        max_entries: spec.limits.max_entries_per_dir,
-        follow_symlinks: false,
-        include_hidden: false,
-        exclude_patterns: Vec::new(),
-        respect_gitignore_names: false,
-    };
-    let report = match walk_confined_subdir(safe_anchor, spec.anchor_dir, rel_dir, &walk_cfg) {
-        Ok(Some(walk_report)) => walk_report,
-        Ok(None) => return,
-        Err(reason) => {
-            warnings.push(format!(
-                "blocked agents directory `{}`: {reason}",
-                display_dir.display()
-            ));
-            return;
-        }
-    };
-    if report.truncated {
-        warnings.push(format!(
-            "agents directory `{}` exceeded scan limit; truncating listing",
-            display_dir.display()
-        ));
-    }
-
-    let mut md_paths = Vec::new();
-    for entry in report.entries {
-        match entry.file_type {
-            EntryKind::File if has_markdown_extension(&entry.rel_path) => {
-                md_paths.push(entry.rel_path);
-            }
-            EntryKind::Symlink => {
-                warnings.push(format!(
-                    "skipping symlinked agent definition `{}` under `{}`",
-                    entry.rel_path,
-                    display_dir.display()
-                ));
-            }
-            EntryKind::File | EntryKind::Directory | EntryKind::Other => {}
-        }
-    }
-    md_paths.sort();
-
-    for entry_rel in md_paths {
-        if out.len() >= MAX_ECOSYSTEM_AGENTS {
-            break;
-        }
-        let Some(without_ext) = strip_markdown_extension(&entry_rel) else {
-            continue;
-        };
-        let fallback_name = without_ext.replace('/', ":");
-        let full_rel = join_rel_path(rel_dir, &entry_rel);
-        let file_path = join_fs_rel(spec.anchor_dir, &full_rel);
-        match read_confined_utf8(safe_anchor, &full_rel, spec.limits.max_file_bytes) {
-            SafeTextRead::Missing => {}
-            SafeTextRead::Blocked { reason } => {
-                warnings.push(format!(
-                    "blocked agent definition `{}`: {reason}",
-                    file_path.display()
-                ));
-            }
-            SafeTextRead::Loaded { content, truncated } => {
-                if truncated {
-                    warnings.push(format!(
-                        "agent definition `{}` exceeded {} bytes and was truncated",
-                        file_path.display(),
-                        spec.limits.max_file_bytes
-                    ));
-                }
-                if let Some(agent) = parse_agent_markdown(
-                    &fallback_name,
-                    &content,
-                    spec.build_source(file_path),
-                    strip_claude_model_dialect,
-                    plugin_root_sub,
-                    warnings,
-                ) {
-                    out.push(agent);
-                }
-            }
-        }
-    }
-}
-
-fn parse_agent_markdown(
-    fallback_name: &str,
-    raw_content: &str,
-    source: DiscoverySource,
-    strip_claude_model_dialect: bool,
-    plugin_root_sub: Option<&str>,
-    warnings: &mut Vec<String>,
-) -> Option<DiscoveredAgentDescriptor> {
-    let parsed = parse_frontmatter(raw_content);
-    for fm_warning in parsed.warnings {
-        warnings.push(format!("agent `{fallback_name}`: {fm_warning}"));
-    }
-    if parsed
-        .fields
-        .get("enabled")
-        .and_then(FrontmatterValue::as_bool)
-        == Some(false)
-    {
-        return None;
-    }
-
-    let name = parsed
-        .fields
-        .get("name")
-        .and_then(FrontmatterValue::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
-        .unwrap_or(fallback_name)
-        .to_owned();
-
-    let system_prompt = match plugin_root_sub {
-        Some(root_str) => substitute_plugin_root_vars(&parsed.body, root_str),
-        None => parsed.body,
-    };
-    if system_prompt.trim().is_empty() {
-        return None;
-    }
-
-    let fm_desc = parsed
-        .fields
-        .get("description")
-        .and_then(FrontmatterValue::as_str)
-        .map_or("", str::trim);
-    let description = derive_concise_description(fm_desc, &system_prompt);
-
-    let raw_models = parse_csv_or_list(parsed.fields.get("model"));
-    let (models, claude_model_dialect_stripped) =
-        if strip_claude_model_dialect && !raw_models.is_empty() {
-            (Vec::new(), true)
-        } else {
-            (raw_models, false)
-        };
-
-    let tools = parse_csv_or_list(parsed.fields.get("tools"));
-    let skills = parse_optional_allowlist(parsed.fields.get("skills"));
-    let mcp_servers = parse_optional_mcp_allowlist(parsed.fields.get("mcp"));
-    let thinking_level = parsed
-        .fields
-        .get("thinkingLevel")
-        .or_else(|| parsed.fields.get("thinking_level"))
-        .or_else(|| parsed.fields.get("effort"))
-        .and_then(FrontmatterValue::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-    let spawns = parsed
-        .fields
-        .get("spawns")
-        .and_then(FrontmatterValue::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-
-    let content_digest = ContentDigest::sha256_of(system_prompt.as_bytes());
-    Some(DiscoveredAgentDescriptor {
-        name,
-        description,
-        models,
-        tools,
-        skills,
-        mcp_servers,
-        thinking_level,
-        spawns,
-        claude_model_dialect_stripped,
-        system_prompt,
-        content_digest,
-        source,
-    })
 }
 
 /// Build a redacted [`DeclarativeSettingsDescriptor`] from a parsed JSON object value.
@@ -856,45 +719,6 @@ pub(crate) fn derive_concise_description(frontmatter_desc: &str, body: &str) -> 
     }
 }
 
-fn parse_csv_or_list(value: Option<&FrontmatterValue>) -> Vec<String> {
-    let Some(val) = value else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in val.to_string_list() {
-        for piece in item.split(',') {
-            let trimmed = piece.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
-            }
-        }
-    }
-    out
-}
-
-fn parse_optional_allowlist(value: Option<&FrontmatterValue>) -> Option<Vec<String>> {
-    let val = value?;
-    match val {
-        FrontmatterValue::Bool(true) => None,
-        FrontmatterValue::Bool(false) => Some(Vec::new()),
-        FrontmatterValue::String(text) => {
-            let trimmed = text.trim();
-            if trimmed == "*" {
-                None
-            } else if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
-                Some(Vec::new())
-            } else {
-                Some(parse_csv_or_list(Some(val)))
-            }
-        }
-        FrontmatterValue::List(_) => Some(parse_csv_or_list(Some(val))),
-    }
-}
-
-fn parse_optional_mcp_allowlist(value: Option<&FrontmatterValue>) -> Option<Vec<String>> {
-    parse_optional_allowlist(value)
-}
-
 pub(crate) fn has_markdown_extension(rel_path: &str) -> bool {
     Path::new(rel_path)
         .extension()
@@ -915,7 +739,27 @@ pub(crate) fn is_valid_descriptor_name(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
+        && !name.chars().any(char::is_control)
         && name != "."
         && name != ".."
         && !name.contains("..")
+}
+
+pub(crate) fn is_valid_command_or_agent_name(name: &str) -> bool {
+    is_valid_descriptor_name(name) && !name.chars().any(char::is_whitespace)
+}
+
+fn apply_command_name_prefix(raw_name: &str, name_prefix: Option<&str>) -> String {
+    match name_prefix {
+        Some(prefix) => {
+            let expected = format!("{prefix}:");
+            if let Some(after) = raw_name.strip_prefix(&expected) {
+                if !after.is_empty() {
+                    return raw_name.to_owned();
+                }
+            }
+            format!("{prefix}:{raw_name}")
+        }
+        None => raw_name.to_owned(),
+    }
 }

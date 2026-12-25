@@ -209,16 +209,16 @@ pub fn extract_template_variables(template_body: &str) -> Vec<String> {
         if let Some(after_open) = rest.strip_prefix("{{") {
             if let Some(close_rel) = after_open.find("}}") {
                 let expr = after_open.get(..close_rel).unwrap_or("").trim();
-                if let Some((var_name, _default_val)) = parse_mustache_expr(expr) {
-                    if var_name != "ARGUMENTS" && var_name != "arguments" {
-                        vars.insert(var_name.to_owned());
-                    }
+                let advance = 2usize.saturating_add(close_rel).saturating_add(2);
+                if expr == "ARGUMENTS" || expr == "arguments" {
+                    cursor = cursor.saturating_add(advance);
+                    continue;
                 }
-                cursor = cursor
-                    .saturating_add(2)
-                    .saturating_add(close_rel)
-                    .saturating_add(2);
-                continue;
+                if let Some((var_name, _default_val)) = parse_mustache_expr(expr) {
+                    vars.insert(var_name.to_owned());
+                    cursor = cursor.saturating_add(advance);
+                    continue;
+                }
             }
         }
         if let Some(ch) = rest.chars().next() {
