@@ -193,16 +193,17 @@ pub fn redact_json_value(value: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Redact inline secrets and credentialed/query URLs from a single string value (`CS-54`, `R19`).
-pub(crate) fn redact_string_for_display(text: &str) -> String {
+pub(super) fn redact_string_for_display(text: &str) -> String {
     if looks_like_inline_secret(text) {
         return REDACTED_SECRET_SENTINEL.to_owned();
     }
     redact_urls_in_text(text)
 }
 
-/// Redact CLI argument lists (catching `--flag secret`, `--flag=secret`, `-H "Header: val"`,
-/// inline secret tokens, and URLs with userinfo/query/fragment credentials) (`CS-54`, `R19`).
-pub(crate) fn redact_args_for_display(args: &[String]) -> Vec<String> {
+/// Redact CLI argument lists (catching `--flag secret`, `-flag secret`, `--flag=secret`,
+/// `-H "Header: val"`, `-H<header>`, inline secret tokens, and URLs with userinfo/query/fragment
+/// credentials) (`CS-54`, `R19`).
+pub(super) fn redact_args_for_display(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut redact_next = false;
 
@@ -226,6 +227,13 @@ fn redact_single_arg(arg: &str) -> (String, bool) {
     }
 
     let trimmed = arg.trim();
+    if trimmed == "-H" {
+        return (arg.to_owned(), true);
+    }
+    if trimmed.starts_with("-H") {
+        return (format!("-H{REDACTED_SECRET_SENTINEL}"), false);
+    }
+
     if let Some((raw_lhs, raw_rhs)) = arg.split_once('=') {
         if is_flag_or_assignment_lhs(raw_lhs.trim()) {
             let lhs_name = raw_lhs.trim().trim_start_matches('-');
@@ -239,11 +247,13 @@ fn redact_single_arg(arg: &str) -> (String, bool) {
         }
     }
 
-    if trimmed == "-H" {
-        return (arg.to_owned(), true);
-    }
-    if let Some(long_flag) = trimmed.strip_prefix("--") {
-        if is_sensitive_key(long_flag) || is_sensitive_arg_flag_name(long_flag) {
+    if let Some(flag_name) = trimmed
+        .strip_prefix("--")
+        .or_else(|| trimmed.strip_prefix('-'))
+    {
+        if !flag_name.starts_with('-')
+            && (is_sensitive_key(flag_name) || is_sensitive_arg_flag_name(flag_name))
+        {
             return (arg.to_owned(), true);
         }
     }
@@ -391,12 +401,7 @@ fn redact_urls_in_text(text: &str) -> String {
         }
 
         let tail = text.get(after_sep..).unwrap_or("");
-        let url_tail_len = tail
-            .char_indices()
-            .find_map(|(idx, ch)| {
-                (ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>')).then_some(idx)
-            })
-            .unwrap_or(tail.len());
+        let url_tail_len = find_url_tail_end(tail);
         let url_end = after_sep.saturating_add(url_tail_len);
         let candidate_url = text.get(scheme_start..url_end).unwrap_or("");
 
@@ -411,6 +416,64 @@ fn redact_urls_in_text(text: &str) -> String {
 
     out.push_str(text.get(cursor..).unwrap_or(""));
     out
+}
+
+fn find_url_tail_end(tail: &str) -> usize {
+    let mut in_query_or_fragment = false;
+    let mut seen_slash = false;
+
+    for (idx, ch) in tail.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>') {
+            return idx;
+        }
+        if matches!(ch, '?' | '#') {
+            in_query_or_fragment = true;
+            continue;
+        }
+        if ch == '/' && !in_query_or_fragment {
+            seen_slash = true;
+            continue;
+        }
+        if matches!(ch, ',' | ';' | '|') {
+            let after_delim = tail.get(idx.saturating_add(ch.len_utf8())..).unwrap_or("");
+            if starts_with_url_scheme(after_delim) || (seen_slash && !in_query_or_fragment) {
+                return idx;
+            }
+        }
+        if seen_slash
+            && !in_query_or_fragment
+            && ch.is_ascii_alphabetic()
+            && starts_with_url_scheme(tail.get(idx..).unwrap_or(""))
+        {
+            return idx;
+        }
+    }
+    tail.len()
+}
+
+fn starts_with_url_scheme(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    let mut idx: usize = 1;
+    let limit = bytes.len().min(32);
+    while idx < limit {
+        let Some(&byte) = bytes.get(idx) else {
+            return false;
+        };
+        if byte == b':' {
+            return bytes.get(idx..idx.saturating_add(3)) == Some(b"://");
+        }
+        if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
+            return false;
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
 }
 
 fn url_contains_credentials_or_query(url: &str) -> bool {

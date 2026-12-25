@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, Ipv6Addr},
     path::Path,
 };
 
@@ -163,6 +164,9 @@ fn parse_agent_plugin_stdio(
         .and_then(serde_json::Value::as_str)
         .filter(|val| !val.is_empty())
         .ok_or_else(|| "`command` must be a non-empty string".to_owned())?;
+    if command.chars().any(char::is_control) {
+        return Err("`command` must not contain control characters".to_owned());
+    }
 
     let resolved_command = if let Some(rel) = command.strip_prefix("./") {
         let components = validate_relative_path(rel)
@@ -170,11 +174,8 @@ fn parse_agent_plugin_stdio(
         let normalized_rel = components.join("/");
         verify_confined_relative_target(safe_root, &normalized_rel, "command", false)?;
         forward_slash_display(&join_fs_rel(root_dir, &normalized_rel))
-    } else if command.contains('/') || command.contains('\\') {
-        return Err(
-            "`command` must be a bare executable name or a plugin-relative `./` path".to_owned(),
-        );
     } else {
+        validate_bare_agent_plugin_command(command)?;
         command.to_owned()
     };
 
@@ -409,7 +410,37 @@ fn parse_agent_plugin_remote(
     })
 }
 
+fn validate_bare_agent_plugin_command(command: &str) -> Result<(), String> {
+    if command
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("`command` must not contain control characters or whitespace".to_owned());
+    }
+    if command.contains(':') {
+        return Err("`command` must not contain drive prefixes or colons".to_owned());
+    }
+    let components = validate_relative_path(command).map_err(|_| {
+        "`command` must be a bare executable name or a plugin-relative `./` path".to_owned()
+    })?;
+    if components.len() != 1 {
+        return Err(
+            "`command` must be a bare executable name or a plugin-relative `./` path".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_agent_plugin_remote_url(raw_url: &str) -> Result<(), String> {
+    if raw_url
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("url must not contain control characters or whitespace".to_owned());
+    }
+    if raw_url.contains('\\') {
+        return Err("url must not contain backslashes".to_owned());
+    }
     if raw_url.contains('#') {
         return Err("url must not contain a fragment".to_owned());
     }
@@ -427,36 +458,91 @@ fn validate_agent_plugin_remote_url(raw_url: &str) -> Result<(), String> {
     if authority.contains('@') {
         return Err("url must not contain user information".to_owned());
     }
-    let host = extract_url_host(authority);
-    if host.is_empty() {
-        return Err("url is missing a host".to_owned());
-    }
+    let host = parse_url_authority_host(authority)?;
     if is_http && !is_loopback_host(host) {
         return Err("non-loopback endpoints must use https".to_owned());
     }
     Ok(())
 }
 
-fn extract_url_host(authority: &str) -> &str {
+fn parse_url_authority_host(authority: &str) -> Result<&str, String> {
     if let Some(after_open) = authority.strip_prefix('[') {
-        if let Some(close_idx) = after_open.find(']') {
-            return authority.get(..close_idx.saturating_add(2)).unwrap_or("");
+        let Some(close_idx) = after_open.find(']') else {
+            return Err("url has unterminated IPv6 host".to_owned());
+        };
+        let ipv6_inner = after_open.get(..close_idx).unwrap_or("");
+        if ipv6_inner.parse::<Ipv6Addr>().is_err() {
+            return Err("url has invalid IPv6 host".to_owned());
         }
+        let host = authority.get(..close_idx.saturating_add(2)).unwrap_or("");
+        let trailing = authority.get(close_idx.saturating_add(2)..).unwrap_or("");
+        if !trailing.is_empty() {
+            let Some(port_str) = trailing.strip_prefix(':') else {
+                return Err(
+                    "url authority contains unexpected characters after IPv6 host".to_owned(),
+                );
+            };
+            validate_url_port(port_str)?;
+        }
+        return Ok(host);
     }
-    authority
-        .split_once(':')
-        .map_or(authority, |(host, _)| host)
+
+    if authority.contains('[') || authority.contains(']') {
+        return Err("url host contains invalid brackets".to_owned());
+    }
+
+    let host = match authority.split_once(':') {
+        Some((host_part, port_str)) => {
+            validate_url_port(port_str)?;
+            host_part
+        }
+        None => authority,
+    };
+
+    if host.is_empty() {
+        return Err("url is missing a host".to_owned());
+    }
+    if host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
+        return Err("url contains invalid host characters".to_owned());
+    }
+    Ok(host)
+}
+
+fn validate_url_port(port_str: &str) -> Result<(), String> {
+    if port_str.is_empty() || !port_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("url contains invalid port".to_owned());
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| "url port out of range".to_owned())?;
+    if port == 0 {
+        return Err("url port must be non-zero".to_owned());
+    }
+    Ok(())
 }
 
 fn is_loopback_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower == "[::1]" || lower == "::1" {
+    if lower == "localhost" {
         return true;
     }
-    let octets: Vec<&str> = lower.split('.').collect();
-    octets.len() == 4
-        && octets.first() == Some(&"127")
-        && octets.iter().all(|octet| octet.parse::<u8>().is_ok())
+    if let Some(ipv6_inner) = lower
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return ipv6_inner
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|addr| addr.is_loopback());
+    }
+    lower
+        .parse::<Ipv4Addr>()
+        .is_ok_and(|addr| addr.is_loopback())
 }
 
 fn is_rfc9110_token(name: &str) -> bool {

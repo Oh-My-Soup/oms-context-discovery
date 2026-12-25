@@ -36,20 +36,20 @@ const KNOWN_MCP_PLATFORMS: &[&str] = &[
 
 /// Options controlling [`parse_mcp_server_map`] behavior across providers.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct McpParseOptions<'scope> {
+pub(super) struct McpParseOptions<'scope> {
     /// Optional plugin name prefix (`<plugin>:<server>`).
-    pub name_prefix: Option<&'scope str>,
+    pub(super) name_prefix: Option<&'scope str>,
     /// Optional plugin root path for `${CLAUDE_PLUGIN_ROOT}` / `${OMS_PLUGIN_ROOT}` substitution.
-    pub plugin_root_sub: Option<&'scope str>,
+    pub(super) plugin_root_sub: Option<&'scope str>,
     /// Optional base directory for resolving relative stdio `command`/`cwd` entries.
-    pub stdio_base_dir: Option<&'scope Path>,
+    pub(super) stdio_base_dir: Option<&'scope Path>,
     /// Optional minimum timeout in ms (Claude Code marketplace enforces 1000ms minimum).
-    pub min_timeout_ms: Option<u64>,
+    pub(super) min_timeout_ms: Option<u64>,
 }
 
 /// Discover declarative MCP servers from native `.oms/[.]mcp.json`, user `<agent_dir>/[.]mcp.json`,
 /// and standalone project root `.mcp.json` / `mcp.json`.
-pub(crate) fn discover_native_and_standalone_mcp_json(
+pub(super) fn discover_native_and_standalone_mcp_json(
     ctx: &DiscoveryContext,
     include_oms: bool,
     include_standalone: bool,
@@ -147,7 +147,7 @@ pub(crate) fn discover_native_and_standalone_mcp_json(
 /// Read and parse a single confined MCP JSON file beneath `safe_anchor`.
 ///
 /// Returns `true` if the file existed and contributed at least one server descriptor.
-pub(crate) fn load_mcp_json_file(
+pub(super) fn load_mcp_json_file(
     safe_anchor: &SafeDir,
     spec: &SourceSpec<'_>,
     rel_file: &str,
@@ -219,7 +219,7 @@ pub(crate) fn load_mcp_json_file(
 }
 
 /// Parse a `mcpServers` JSON object map into declarative [`McpServerDescriptor`] entries.
-pub(crate) fn parse_mcp_server_map(
+pub(super) fn parse_mcp_server_map(
     server_map: &serde_json::Map<String, serde_json::Value>,
     source: &DiscoverySource,
     opts: McpParseOptions<'_>,
@@ -415,7 +415,7 @@ fn maybe_sub_root(value: &str, plugin_root_sub: Option<&str>) -> String {
 
 /// Resolve a relative `./` or path-containing stdio `command` against `base_dir` while leaving
 /// bare executable names (e.g. `"npx"`, `"uvx"`) untouched.
-pub(crate) fn resolve_relative_stdio_command(token: &str, base_dir: &Path) -> String {
+pub(super) fn resolve_relative_stdio_command(token: &str, base_dir: &Path) -> String {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -432,7 +432,7 @@ pub(crate) fn resolve_relative_stdio_command(token: &str, base_dir: &Path) -> St
 
 /// Resolve any relative stdio `cwd` (including bare subdirectory names like `"srv"`) against
 /// `base_dir`, failing closed by leaving escaping paths untouched.
-pub(crate) fn resolve_relative_stdio_cwd(token: &str, base_dir: &Path) -> String {
+pub(super) fn resolve_relative_stdio_cwd(token: &str, base_dir: &Path) -> String {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -455,7 +455,7 @@ pub(crate) fn resolve_relative_stdio_cwd(token: &str, base_dir: &Path) -> String
 
 /// Collect declarative `${VAR}`, `${VAR:-default}`, and `{env:VAR}` variable references without
 /// reading live host process environment values (`CS-54`, `R19`).
-pub(crate) fn collect_env_var_refs(text: &str, out: &mut BTreeSet<String>) {
+pub(super) fn collect_env_var_refs(text: &str, out: &mut BTreeSet<String>) {
     let mut cursor: usize = 0;
     while cursor < text.len() {
         let rest = text.get(cursor..).unwrap_or("");
@@ -690,7 +690,7 @@ fn parse_env_map(
     Some((env, literal_keys))
 }
 
-pub(crate) fn parse_string_map(
+pub(super) fn parse_string_map(
     value: Option<&serde_json::Value>,
     plugin_root_sub: Option<&str>,
 ) -> BTreeMap<String, String> {
@@ -706,9 +706,7 @@ pub(crate) fn parse_string_map(
     out
 }
 
-pub(crate) fn parse_auth_descriptor(
-    value: Option<&serde_json::Value>,
-) -> Option<McpAuthDescriptor> {
+fn parse_auth_descriptor(value: Option<&serde_json::Value>) -> Option<McpAuthDescriptor> {
     let map = value?.as_object()?;
     let kind = match map.get("type").and_then(serde_json::Value::as_str)? {
         "oauth" => McpAuthKind::OAuth,
@@ -725,7 +723,7 @@ pub(crate) fn parse_auth_descriptor(
     })
 }
 
-pub(crate) fn parse_oauth_descriptor(
+pub(super) fn parse_oauth_descriptor(
     value: Option<&serde_json::Value>,
 ) -> Option<McpOAuthDescriptor> {
     let map = value?.as_object()?;

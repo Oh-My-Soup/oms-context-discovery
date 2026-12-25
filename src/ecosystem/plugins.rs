@@ -23,8 +23,9 @@ use crate::{
         },
         mcp_json::{McpParseOptions, load_mcp_json_file, parse_mcp_server_map},
         scan::{
-            CommandScanOptions, ScanLimits, SkillScanOptions, SourceSpec, open_anchor_or_warn,
-            scan_agents_dir, scan_ecosystem_commands_dir, scan_ecosystem_skills_dir,
+            CommandScanOptions, ScanLimits, SkillScanOptions, SourceSpec, is_valid_descriptor_name,
+            open_anchor_or_warn, scan_agents_dir, scan_ecosystem_commands_dir,
+            scan_ecosystem_skills_dir,
         },
         types::{
             DiscoveredAgentDescriptor, DiscoveredCommandEntry, DiscoveredSkillEntry,
@@ -60,17 +61,17 @@ pub struct PluginsEcosystemOutput {
 
 /// Input options selecting which plugin roots and ecosystems to discover.
 #[derive(Debug, Clone)]
-pub(crate) struct PluginDiscoveryOptions<'scope> {
-    pub ecosystems: &'scope BTreeSet<DiscoveryEcosystem>,
-    pub include_user_scopes: bool,
-    pub plugin_dirs: &'scope [PathBuf],
-    pub extension_roots: &'scope [PathBuf],
-    pub limits: ScanLimits,
+pub(super) struct PluginDiscoveryOptions<'scope> {
+    pub(super) ecosystems: &'scope BTreeSet<DiscoveryEcosystem>,
+    pub(super) include_user_scopes: bool,
+    pub(super) plugin_dirs: &'scope [PathBuf],
+    pub(super) extension_roots: &'scope [PathBuf],
+    pub(super) limits: ScanLimits,
 }
 
 /// Discover declarative plugin manifests, skills, commands, prompts, agents, and MCP servers
 /// across `oms-plugins`, `agent-plugins`, and `claude-plugins`.
-pub(crate) fn discover_plugins_provider(
+pub(super) fn discover_plugins_provider(
     ctx: &DiscoveryContext,
     opts: &PluginDiscoveryOptions<'_>,
 ) -> PluginsEcosystemOutput {
@@ -534,13 +535,24 @@ fn load_claude_marketplace_plugin(
     }
 
     if portable_allowed || !components.is_empty() {
-        let name = active_manifest
+        let name = match active_manifest
             .and_then(|obj| obj.get("name"))
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|val| !val.is_empty())
-            .unwrap_or(&candidate.plugin_name)
-            .to_owned();
+        {
+            Some(manifest_name) if is_valid_descriptor_name(manifest_name) => {
+                manifest_name.to_owned()
+            }
+            Some(manifest_name) => {
+                output.warnings.push(format!(
+                    "[claude-plugins] ignoring invalid manifest `name` `{manifest_name}` for `{}`",
+                    candidate.plugin_name
+                ));
+                candidate.plugin_name.clone()
+            }
+            None => candidate.plugin_name.clone(),
+        };
         let version = active_manifest
             .and_then(|obj| obj.get("version"))
             .and_then(serde_json::Value::as_str)

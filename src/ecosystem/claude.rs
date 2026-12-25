@@ -50,7 +50,7 @@ pub struct ClaudeEcosystemOutput {
 
 /// Discover declarative Claude Code configuration from project `.claude/` ancestors and
 /// optionally user `~/.claude/`.
-pub(crate) fn discover_claude_provider(
+pub(super) fn discover_claude_provider(
     ctx: &DiscoveryContext,
     include_user_scopes: bool,
     limits: ScanLimits,

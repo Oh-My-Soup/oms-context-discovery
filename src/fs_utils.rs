@@ -288,7 +288,7 @@ fn insert_ceiling(ceilings: &mut BTreeSet<PathBuf>, path: &Path) {
 
 /// Normalize a path for cross-platform equality comparisons (lowercasing on Windows, resolving
 /// `.` segments lexically).
-fn normalize_comparison_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_comparison_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         if component != Component::CurDir {

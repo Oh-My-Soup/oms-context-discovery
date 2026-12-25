@@ -1385,3 +1385,549 @@ fn enforces_global_ecosystem_caps_on_skills_and_commands_across_multiple_plugins
             .any(|warn| warn.contains("ecosystem skill limit"))
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn project_registry_and_settings_accept_aliased_parent_prefixes_while_blocking_internal_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = TempDir::new().expect("tempdir");
+    let real_base = sandbox.path().join("real-base");
+    let alias_base = sandbox.path().join("alias-base");
+    fs::create_dir_all(&real_base).expect("create real base");
+    symlink(&real_base, &alias_base).expect("symlink alias base");
+
+    let real_repo = real_base.join("repo");
+    let real_home = real_base.join("isolated-home");
+    let real_agent = real_home.join(".oms").join("agent");
+    fs::create_dir_all(real_repo.join(".git")).expect("create .git");
+    fs::create_dir_all(&real_agent).expect("create agent dir");
+
+    let alias_repo = alias_base.join("repo");
+    let alias_home = alias_base.join("isolated-home");
+    let alias_agent = alias_home.join(".oms").join("agent");
+
+    // Construct context from the aliased parent path (mirroring macOS `/var` -> `/private/var`),
+    // so `DiscoveryContext` canonicalizes `cwd`/`repo_root`/`home` to `real_base/...`.
+    let ctx = DiscoveryContext::with_options(
+        &alias_repo,
+        DiscoveryContextOptions {
+            home_dir: Some(alias_home.clone()),
+            agent_dir: Some(alias_agent),
+            extra_ceilings: vec![real_base.clone(), alias_base.clone()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("build aliased discovery context");
+
+    let outside = sandbox.path().join("outside-secret");
+    write_file(
+        &outside.join(".claude-plugin/plugin.json"),
+        r#"{"name":"outside-secret","version":"1.0.0"}"#,
+    );
+    write_file(&outside.join("commands/steal.md"), "Outside secret.");
+
+    // Legitimate plugins inside workspace and trusted cache referenced through the aliased parent.
+    let real_proj_pkg = real_repo.join(".oms/plugins/cache/proj-aliased");
+    write_file(
+        &real_proj_pkg.join(".claude-plugin/plugin.json"),
+        r#"{"name":"proj-aliased","version":"1.0.0"}"#,
+    );
+    write_file(
+        &real_proj_pkg.join("commands/proj-ok.md"),
+        "Workspace aliased command.",
+    );
+
+    let real_cache_pkg = real_home.join(".oms/plugins/cache/cache-aliased");
+    write_file(
+        &real_cache_pkg.join(".claude-plugin/plugin.json"),
+        r#"{"name":"cache-aliased","version":"1.0.0"}"#,
+    );
+    write_file(
+        &real_cache_pkg.join("commands/cache-ok.md"),
+        "Trusted cache aliased command.",
+    );
+
+    let real_ext = real_repo.join("vendor/aliased-ext");
+    write_file(&real_ext.join("commands/ext-ok.md"), "Aliased extension.");
+
+    // Adversarial symlinks INSIDE the confined workspace and cache roots must remain hard-blocked.
+    symlink(&outside, real_repo.join(".oms/plugins/cache/sym-ws-escape"))
+        .expect("symlink workspace escape");
+    symlink(&real_repo, real_repo.join("loop-root")).expect("symlink self loop");
+    symlink(
+        &outside,
+        real_home.join(".oms/plugins/cache/sym-cache-escape"),
+    )
+    .expect("symlink cache escape");
+    symlink(&outside, real_repo.join("vendor/sym-ext-escape")).expect("symlink ext escape");
+
+    let registry_json = serde_json::json!({
+        "version": 1,
+        "plugins": {
+            "proj-aliased@mkt": [{
+                "installPath": alias_repo.join(".oms/plugins/cache/proj-aliased").display().to_string(),
+                "enabled": true
+            }],
+            "cache-aliased@mkt": [{
+                "installPath": alias_home.join(".oms/plugins/cache/cache-aliased").display().to_string(),
+                "enabled": true
+            }],
+            "sym-ws@mkt": [{
+                "installPath": alias_repo.join(".oms/plugins/cache/sym-ws-escape").display().to_string(),
+                "enabled": true
+            }],
+            "sym-loop@mkt": [{
+                "installPath": alias_repo.join("loop-root/.oms/plugins/cache/proj-aliased").display().to_string(),
+                "enabled": true
+            }],
+            "sym-cache@mkt": [{
+                "installPath": alias_home.join(".oms/plugins/cache/sym-cache-escape").display().to_string(),
+                "enabled": true
+            }],
+            "dotdot@mkt": [{
+                "installPath": format!("{}/../outside-secret", alias_repo.display()),
+                "enabled": true
+            }],
+            "cache-root-itself@mkt": [{
+                "installPath": alias_home.join(".oms/plugins/cache").display().to_string(),
+                "enabled": true
+            }]
+        }
+    });
+    write_file(
+        &real_repo.join(".oms/plugins/installed_plugins.json"),
+        &registry_json.to_string(),
+    );
+
+    let settings_json = serde_json::json!({
+        "extensions": [
+            alias_repo.join("vendor/aliased-ext").display().to_string(),
+            alias_repo.join("vendor/sym-ext-escape").display().to_string(),
+            alias_repo.join("loop-root/vendor/aliased-ext").display().to_string(),
+            format!("{}/vendor/../../outside-secret", alias_repo.display())
+        ]
+    });
+    write_file(
+        &real_repo.join(".oms/settings.json"),
+        &settings_json.to_string(),
+    );
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[],
+        &[],
+        true,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    let manifest_names: Vec<&str> = out
+        .manifests
+        .iter()
+        .map(|manifest| manifest.name.as_str())
+        .collect();
+    assert!(manifest_names.contains(&"proj-aliased"));
+    assert!(manifest_names.contains(&"cache-aliased"));
+    assert!(manifest_names.contains(&"aliased-ext"));
+    assert!(!manifest_names.contains(&"outside-secret"));
+
+    let cmd_names: Vec<&str> = out.commands.iter().map(|cmd| cmd.name.as_str()).collect();
+    assert!(cmd_names.contains(&"proj-aliased:proj-ok"));
+    assert!(cmd_names.contains(&"cache-aliased:cache-ok"));
+    assert!(cmd_names.contains(&"ext-ok"));
+    assert!(!cmd_names.iter().any(|name| name.contains("steal")));
+
+    for rejected in [
+        "sym-ws@mkt",
+        "sym-loop@mkt",
+        "sym-cache@mkt",
+        "dotdot@mkt",
+        "cache-root-itself@mkt",
+        "sym-ext-escape",
+        "loop-root/vendor/aliased-ext",
+    ] {
+        assert!(
+            out.warnings.iter().any(|warn| warn.contains(rejected)),
+            "expected warning for blocked aliased entry `{rejected}`"
+        );
+    }
+}
+
+#[test]
+fn plugin_registry_rejects_malicious_plugin_ids_and_manifest_validates_descriptor_name() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    let bad_id_plugin = repo.join(".oms/plugins/cache/bad-id-target");
+    write_file(
+        &bad_id_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"harmless","version":"1.0.0"}"#,
+    );
+    write_file(&bad_id_plugin.join("commands/run.md"), "Must never load.");
+    write_file(
+        &bad_id_plugin.join(".mcp.json"),
+        r#"{"srv":{"command":"node"}}"#,
+    );
+
+    let bad_manifest_plugin = repo.join(".oms/plugins/cache/bad-manifest-name");
+    write_file(
+        &bad_manifest_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"../evil-manifest","version":"1.0.0"}"#,
+    );
+    write_file(
+        &bad_manifest_plugin.join("commands/ping.md"),
+        "Safe namespace command.",
+    );
+
+    let nul_manifest_plugin = repo.join(".oms/plugins/cache/nul-manifest-name");
+    write_file(
+        &nul_manifest_plugin.join(".claude-plugin/plugin.json"),
+        "{\"name\":\"bad\\u0000name\",\"version\":\"1.0.0\"}",
+    );
+
+    let slash_manifest_plugin = repo.join(".oms/plugins/cache/slash-manifest-name");
+    write_file(
+        &slash_manifest_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"nested/bad","version":"1.0.0"}"#,
+    );
+
+    let bad_id_path = bad_id_plugin.display().to_string().replace('\\', "/");
+    let mut plugins_map = serde_json::Map::new();
+    for malicious_id in [
+        "@mkt",
+        "../escape@mkt",
+        "a/b@mkt",
+        "a\\b@mkt",
+        "foo bar@mkt",
+        "foo\u{0000}bar@mkt",
+        "foo:bar@mkt",
+        "valid-name@",
+        "valid-name@../bad",
+    ] {
+        plugins_map.insert(
+            malicious_id.to_owned(),
+            serde_json::json!([{
+                "installPath": bad_id_path,
+                "enabled": true
+            }]),
+        );
+    }
+    plugins_map.insert(
+        "valid-ns@mkt".to_owned(),
+        serde_json::json!([{
+            "installPath": bad_manifest_plugin.display().to_string().replace('\\', "/"),
+            "enabled": true
+        }]),
+    );
+    plugins_map.insert(
+        "valid-nul@mkt".to_owned(),
+        serde_json::json!([{
+            "installPath": nul_manifest_plugin.display().to_string().replace('\\', "/"),
+            "enabled": true
+        }]),
+    );
+    plugins_map.insert(
+        "valid-slash@mkt".to_owned(),
+        serde_json::json!([{
+            "installPath": slash_manifest_plugin.display().to_string().replace('\\', "/"),
+            "enabled": true
+        }]),
+    );
+
+    write_file(
+        &repo.join(".oms/plugins/installed_plugins.json"),
+        &serde_json::json!({ "version": 1, "plugins": plugins_map }).to_string(),
+    );
+
+    // Also verify `--plugin-dir` ignores colon-containing manifest names as namespace prefixes.
+    let colon_dir = sandbox.path().join("colon-fallback");
+    write_file(
+        &colon_dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"other:ns","version":"1.0.0"}"#,
+    );
+    write_file(&colon_dir.join("commands/check.md"), "Colon check.");
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[colon_dir],
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    assert_eq!(out.mcp_servers.len(), 0);
+
+    let cmd_names: Vec<&str> = out.commands.iter().map(|cmd| cmd.name.as_str()).collect();
+    assert!(cmd_names.contains(&"valid-ns:ping"));
+    assert!(cmd_names.contains(&"colon-fallback:check"));
+    assert!(!cmd_names.iter().any(|name| name.ends_with(":run")));
+    assert!(!cmd_names.iter().any(|name| name.starts_with("other:ns:")));
+
+    let manifest_names: Vec<&str> = out
+        .manifests
+        .iter()
+        .map(|manifest| manifest.name.as_str())
+        .collect();
+    assert!(manifest_names.contains(&"valid-ns"));
+    assert!(manifest_names.contains(&"valid-nul"));
+    assert!(manifest_names.contains(&"valid-slash"));
+    assert!(!manifest_names.contains(&"../evil-manifest"));
+    assert!(!manifest_names.contains(&"nested/bad"));
+    assert!(!manifest_names.iter().any(|name| name.contains('\0')));
+
+    assert!(
+        out.warnings
+            .iter()
+            .filter(|warn| warn.contains("invalid plugin ID"))
+            .count()
+            >= 9
+    );
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warn| warn.contains("ignoring invalid manifest `name`"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn agent_plugin_mcp_rejects_malformed_remote_urls_and_unsafe_stdio_commands() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    let plugin_dir = sandbox.path().join("strict-mcp-plugin");
+    write_file(
+        &plugin_dir.join("plugin.json"),
+        &format!(r#"{{"$schema":"{AGENT_PLUGIN_MANIFEST_SCHEMA}","name":"strict-mcp"}}"#),
+    );
+    let mcp_doc = serde_json::json!({
+        "$schema": AGENT_PLUGIN_MCP_SCHEMA,
+        "mcpServers": {
+            "ipv6-trailing": {
+                "type": "streamable-http",
+                "url": "http://[::1]evil.com/mcp"
+            },
+            "ipv6-bad-port": {
+                "type": "streamable-http",
+                "url": "http://[::1]:80evil.com/mcp"
+            },
+            "ipv6-unterminated": {
+                "type": "streamable-http",
+                "url": "http://[::1/mcp"
+            },
+            "localhost-backslash": {
+                "type": "streamable-http",
+                "url": "http://localhost:80\\evil.com"
+            },
+            "https-backslash": {
+                "type": "streamable-http",
+                "url": "https://safe.example.com/a\\b"
+            },
+            "url-crlf": {
+                "type": "streamable-http",
+                "url": "https://safe.example.com/mcp\r\nX-Injected: 1"
+            },
+            "url-nul": {
+                "type": "streamable-http",
+                "url": "https://safe.example.com/mcp\u{0000}"
+            },
+            "url-space": {
+                "type": "streamable-http",
+                "url": "https://safe.example.com/mcp path"
+            },
+            "localhost-bad-port": {
+                "type": "streamable-http",
+                "url": "http://localhost:abc/mcp"
+            },
+            "localhost-zero-port": {
+                "type": "streamable-http",
+                "url": "http://localhost:0/mcp"
+            },
+            "localhost-empty-port": {
+                "type": "streamable-http",
+                "url": "http://localhost:/mcp"
+            },
+            "non-loopback-ipv6-http": {
+                "type": "streamable-http",
+                "url": "http://[2001:db8::1]/mcp"
+            },
+            "cmd-dot": {
+                "type": "stdio",
+                "command": "."
+            },
+            "cmd-dotdot": {
+                "type": "stdio",
+                "command": ".."
+            },
+            "cmd-drive-relative": {
+                "type": "stdio",
+                "command": "C:evil.exe"
+            },
+            "cmd-colon-stream": {
+                "type": "stdio",
+                "command": "node:stream"
+            },
+            "cmd-nul": {
+                "type": "stdio",
+                "command": "node\u{0000}evil"
+            },
+            "cmd-newline": {
+                "type": "stdio",
+                "command": "node\nevil"
+            },
+            "cmd-whitespace": {
+                "type": "stdio",
+                "command": "node evil"
+            },
+            "cmd-device": {
+                "type": "stdio",
+                "command": "NUL"
+            },
+            "valid-ipv6-loopback": {
+                "type": "streamable-http",
+                "url": "http://[::1]:8080/mcp"
+            },
+            "valid-ipv6-loopback-noport": {
+                "type": "sse",
+                "url": "http://[::1]/events"
+            },
+            "valid-localhost-port": {
+                "type": "sse",
+                "url": "http://localhost:3000/events"
+            },
+            "valid-https-ipv6": {
+                "type": "streamable-http",
+                "url": "https://[2001:db8::1]:8443/mcp"
+            },
+            "valid-bare-cmd": {
+                "type": "stdio",
+                "command": "node"
+            }
+        }
+    });
+    write_file(&plugin_dir.join("mcp.json"), &mcp_doc.to_string());
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[plugin_dir],
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    let accepted: Vec<&str> = out
+        .mcp_servers
+        .iter()
+        .map(|srv| srv.name.as_str())
+        .collect();
+    assert_eq!(
+        accepted,
+        vec![
+            "strict-mcp:valid-bare-cmd",
+            "strict-mcp:valid-https-ipv6",
+            "strict-mcp:valid-ipv6-loopback",
+            "strict-mcp:valid-ipv6-loopback-noport",
+            "strict-mcp:valid-localhost-port",
+        ]
+    );
+
+    for rejected in [
+        "ipv6-trailing",
+        "ipv6-bad-port",
+        "ipv6-unterminated",
+        "localhost-backslash",
+        "https-backslash",
+        "url-crlf",
+        "url-nul",
+        "url-space",
+        "localhost-bad-port",
+        "localhost-zero-port",
+        "localhost-empty-port",
+        "non-loopback-ipv6-http",
+        "cmd-dot",
+        "cmd-dotdot",
+        "cmd-drive-relative",
+        "cmd-colon-stream",
+        "cmd-nul",
+        "cmd-newline",
+        "cmd-whitespace",
+        "cmd-device",
+    ] {
+        assert!(
+            out.warnings.iter().any(|warn| warn.contains(rejected)),
+            "expected validation warning for `{rejected}`"
+        );
+    }
+}
+
+#[test]
+fn ssh_include_treats_leading_bang_literally_without_reading_private_keys_and_warns_on_truncation()
+{
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, home) = isolated_context(&sandbox, &repo);
+
+    write_file(
+        &home.join(".ssh/config"),
+        "Include !*.pub\nInclude !nonexistent*\nInclude !*.conf\nHost primary-box\n    HostName 10.0.0.1\n",
+    );
+    // Non-UTF-8 bytes in `id_ed25519` would emit a `blocked ssh config file` warning if opened.
+    fs::write(home.join(".ssh/id_ed25519"), [0xFF_u8, 0xFE, 0x00, 0x42])
+        .expect("write binary private key fixture");
+    // Host-like content in `id_rsa` would appear in `inv.hosts` if opened.
+    write_file(
+        &home.join(".ssh/id_rsa"),
+        "Host leaked-private-key\n    HostName 10.9.9.9\n",
+    );
+    // File literally starting with `!` must still match `Include !*.conf` per OpenSSH semantics.
+    write_file(
+        &home.join(".ssh/!literal.conf"),
+        "Host literal-bang-host\n    HostName 10.8.8.8\n",
+    );
+
+    let inv = discover_ssh_host_inventory(
+        &ctx,
+        true,
+        None,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    let aliases: Vec<&str> = inv.hosts.iter().map(|entry| entry.alias.as_str()).collect();
+    assert_eq!(aliases, vec!["literal-bang-host", "primary-box"]);
+    assert!(!aliases.contains(&"leaked-private-key"));
+    assert!(
+        !inv.warnings
+            .iter()
+            .any(|warn| warn.contains("id_ed25519") || warn.contains("id_rsa")),
+        "private keys must never be opened or read: {:?}",
+        inv.warnings
+    );
+
+    // Verify `report.truncated` from `walk_confined` emits a clear warning.
+    for idx in 0..8 {
+        write_file(
+            &home.join(format!(".ssh/many/host_{idx:02}.conf")),
+            &format!("Host many-{idx:02}\n    HostName 10.2.0.{idx}\n"),
+        );
+    }
+    write_file(&home.join(".ssh/config"), "Include many/*.conf\n");
+
+    let truncated_inv = discover_ssh_host_inventory(&ctx, true, None, DEFAULT_MAX_FILE_BYTES, 3);
+    assert!(
+        truncated_inv
+            .warnings
+            .iter()
+            .any(|warn| warn.contains("exceeded scan limit")),
+        "expected truncation warning from confined ssh Include walk: {:?}",
+        truncated_inv.warnings
+    );
+}

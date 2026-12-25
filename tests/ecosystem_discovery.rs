@@ -1035,3 +1035,141 @@ fn discover_ecosystem_scans_codex_and_opencode_prompts_once_without_duplicate_wa
     );
     assert_eq!(oc_standalone.prompts.len(), 1);
 }
+
+#[test]
+fn redacts_delimited_multi_urls_single_dash_secret_flags_and_attached_header_flags() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    write_file(
+        &repo.join(".claude/settings.json"),
+        r#"{
+            "comma_clean_then_cred": "https://clean.example.com/a,https://u:comma-sec-alpha@b.com/y",
+            "comma_both_creds": "https://u:comma-sec-beta@a.com/x,https://u:comma-sec-gamma@b.com/y",
+            "semicolon_urls": "https://clean.example.com/a;https://u:semi-sec-delta@b.com/y",
+            "pipe_urls": "https://clean.example.com/a|https://u:pipe-sec-epsilon@b.com/y",
+            "query_with_comma": "https://api.example.com/v1?scopes=read,write&token=query-comma-sec-zeta",
+            "query_then_comma_url": "https://api.example.com/v1?k=qmulti-sec-eta,https://u:qmulti-sec-theta@b.com/y",
+            "userinfo_with_comma": "https://u:pass,comma-sec-iota@a.com/x",
+            "mcpServers": {
+                "cli-srv": {
+                    "command": "my-cli",
+                    "args": [
+                        "-y",
+                        "pkg-name",
+                        "-p",
+                        "8080",
+                        "-token",
+                        "single-dash-tok-kappa",
+                        "-api-key",
+                        "single-dash-key-lambda",
+                        "-password",
+                        "single-dash-pw-mu",
+                        "-header",
+                        "X-Custom: single-dash-hdr-nu",
+                        "-HX-Attached: attached-hdr-xi",
+                        "-HAuthorization: Bearer attached-hdr-omicron",
+                        "-H=X-Eq: attached-hdr-pi",
+                        "https://clean.example.com/a,https://u:arg-comma-sec-rho@b.com/y"
+                    ]
+                }
+            }
+        }"#,
+    );
+
+    let res = discover_ecosystem(
+        &ctx,
+        &EcosystemDiscoveryConfig {
+            include_user_scopes: false,
+            ..EcosystemDiscoveryConfig::default()
+        },
+    );
+
+    let settings = res
+        .settings
+        .iter()
+        .find(|entry| entry.source.ecosystem == DiscoveryEcosystem::Claude)
+        .expect("claude settings");
+    let settings_json = serde_json::to_string(&settings.redacted_data).expect("serialize");
+    let settings_debug = format!("{settings:?}");
+
+    let server = res
+        .mcp_servers
+        .items
+        .iter()
+        .find(|entry| entry.name == "cli-srv")
+        .expect("cli-srv");
+    let server_debug = format!("{server:?}");
+
+    let all_secrets = [
+        "comma-sec-alpha",
+        "comma-sec-beta",
+        "comma-sec-gamma",
+        "semi-sec-delta",
+        "pipe-sec-epsilon",
+        "query-comma-sec-zeta",
+        "qmulti-sec-eta",
+        "qmulti-sec-theta",
+        "pass,comma-sec-iota",
+        "comma-sec-iota",
+        "single-dash-tok-kappa",
+        "single-dash-key-lambda",
+        "single-dash-pw-mu",
+        "single-dash-hdr-nu",
+        "attached-hdr-xi",
+        "attached-hdr-omicron",
+        "attached-hdr-pi",
+        "arg-comma-sec-rho",
+    ];
+
+    for secret in all_secrets {
+        assert!(
+            !settings_json.contains(secret),
+            "settings JSON leaked `{secret}`: {settings_json}"
+        );
+        assert!(
+            !settings_debug.contains(secret),
+            "settings Debug leaked `{secret}`"
+        );
+        assert!(
+            !server_debug.contains(secret),
+            "McpServerDescriptor Debug leaked `{secret}`: {server_debug}"
+        );
+    }
+
+    assert_eq!(
+        settings.redacted_data["comma_clean_then_cred"].as_str(),
+        Some("https://clean.example.com/a,https://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        settings.redacted_data["comma_both_creds"].as_str(),
+        Some("https://[REDACTED]@a.com/x,https://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        settings.redacted_data["semicolon_urls"].as_str(),
+        Some("https://clean.example.com/a;https://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        settings.redacted_data["pipe_urls"].as_str(),
+        Some("https://clean.example.com/a|https://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        settings.redacted_data["query_with_comma"].as_str(),
+        Some("https://api.example.com/v1?[REDACTED]")
+    );
+    assert_eq!(
+        settings.redacted_data["query_then_comma_url"].as_str(),
+        Some("https://api.example.com/v1?[REDACTED],https://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        settings.redacted_data["userinfo_with_comma"].as_str(),
+        Some("https://[REDACTED]@a.com/x")
+    );
+
+    // Benign short flags and their values must remain intact.
+    assert!(server_debug.contains("pkg-name"));
+    assert!(server_debug.contains("8080"));
+    assert!(server_debug.contains("-H[REDACTED]"));
+}

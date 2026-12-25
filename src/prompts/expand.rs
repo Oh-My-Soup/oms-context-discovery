@@ -615,7 +615,7 @@ fn eval_positional_slice(spec: &str, args: &[String]) -> Option<String> {
     }
 }
 
-pub(crate) fn is_valid_var_name(name: &str) -> bool {
+pub(super) fn is_valid_var_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name

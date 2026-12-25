@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig};
 
-pub(crate) use self::agents::scan_agents_dir;
+pub(super) use self::agents::scan_agents_dir;
 use crate::{
     ecosystem::types::{
         DeclarativeSettingsDescriptor, DiscoveredCommandEntry, DiscoveredInstruction,
@@ -23,10 +23,10 @@ use crate::{
 };
 
 /// Maximum nested directory depth when scanning recursive command directories.
-pub(crate) const MAX_COMMAND_WALK_DEPTH: usize = 6;
+const MAX_COMMAND_WALK_DEPTH: usize = 6;
 
 /// Maximum nested directory depth when scanning instruction or agent directories.
-pub(crate) const MAX_DESCRIPTOR_WALK_DEPTH: usize = 4;
+const MAX_DESCRIPTOR_WALK_DEPTH: usize = 4;
 
 /// Common bounds passed to confined ecosystem scanners.
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,7 +61,7 @@ impl SourceSpec<'_> {
 }
 
 /// Read a single instruction file (`rel_path`) strictly beneath `safe_anchor`.
-pub(crate) fn scan_single_instruction_file(
+pub(super) fn scan_single_instruction_file(
     safe_anchor: &SafeDir,
     spec: &SourceSpec<'_>,
     rel_path: &str,
@@ -133,7 +133,7 @@ pub(crate) fn scan_single_instruction_file(
 }
 
 /// Scan all declarative Markdown instruction files inside `rel_dir` using `walk_confined`.
-pub(crate) fn scan_instructions_dir(
+pub(super) fn scan_instructions_dir(
     safe_anchor: &SafeDir,
     spec: &SourceSpec<'_>,
     rel_dir: &str,
@@ -204,14 +204,14 @@ pub(crate) fn scan_instructions_dir(
 
 /// Options controlling [`scan_ecosystem_skills_dir`].
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct SkillScanOptions<'scope> {
-    pub require_description: bool,
-    pub include_self: bool,
-    pub plugin_root_sub: Option<&'scope str>,
+pub(super) struct SkillScanOptions<'scope> {
+    pub(super) require_description: bool,
+    pub(super) include_self: bool,
+    pub(super) plugin_root_sub: Option<&'scope str>,
 }
 
 /// Scan `SKILL.md` subdirectories strictly inside `rel_dir` beneath `safe_anchor`.
-pub(crate) fn scan_ecosystem_skills_dir(
+pub(super) fn scan_ecosystem_skills_dir(
     safe_anchor: &SafeDir,
     spec: &SourceSpec<'_>,
     rel_dir: &str,
@@ -408,15 +408,15 @@ fn load_ecosystem_skill_entry(
 
 /// Options controlling [`scan_ecosystem_commands_dir`].
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CommandScanOptions<'scope> {
-    pub recursive: bool,
-    pub name_prefix: Option<&'scope str>,
-    pub plugin_root_sub: Option<&'scope str>,
+pub(super) struct CommandScanOptions<'scope> {
+    pub(super) recursive: bool,
+    pub(super) name_prefix: Option<&'scope str>,
+    pub(super) plugin_root_sub: Option<&'scope str>,
 }
 
 /// Scan declarative Markdown slash commands inside `rel_dir` using `walk_confined` (zero
 /// executable JS/TS/shell files, `R16`).
-pub(crate) fn scan_ecosystem_commands_dir(
+pub(super) fn scan_ecosystem_commands_dir(
     safe_anchor: &SafeDir,
     spec: &SourceSpec<'_>,
     rel_dir: &str,
@@ -637,7 +637,7 @@ fn build_command_entry(
 }
 
 /// Build a redacted [`DeclarativeSettingsDescriptor`] from a parsed JSON object value.
-pub(crate) fn build_declarative_settings(
+pub(super) fn build_declarative_settings(
     format: &str,
     raw_content: &str,
     parsed_json: &serde_json::Value,
@@ -677,7 +677,7 @@ pub(crate) fn open_anchor_or_warn(
 }
 
 /// Single-pass non-recursive substitution for `${CLAUDE_PLUGIN_ROOT}` and `${OMS_PLUGIN_ROOT}`.
-pub(crate) fn substitute_plugin_root_vars(input: &str, plugin_root: &str) -> String {
+pub(super) fn substitute_plugin_root_vars(input: &str, plugin_root: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor: usize = 0;
 
@@ -733,7 +733,7 @@ pub(crate) fn strip_markdown_extension(rel_path: &str) -> Option<&str> {
     rel_path.get(..stem_len)
 }
 
-pub(crate) fn is_valid_descriptor_name(name: &str) -> bool {
+pub(super) fn is_valid_descriptor_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.contains('/')

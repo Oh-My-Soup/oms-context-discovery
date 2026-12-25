@@ -64,19 +64,19 @@ const SKILL_ALLOWED_FIELDS: &[&str] = &[
 
 /// Validated portable manifest fields from a root `plugin.json` targeting Agent Plugins 1.0.0.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AgentPluginManifest {
-    pub name: String,
-    pub version: Option<String>,
-    pub description: Option<String>,
-    pub homepage: Option<String>,
-    pub repository: Option<String>,
-    pub license: Option<String>,
-    pub keywords: Vec<String>,
+pub(super) struct AgentPluginManifest {
+    pub(super) name: String,
+    pub(super) version: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) homepage: Option<String>,
+    pub(super) repository: Option<String>,
+    pub(super) license: Option<String>,
+    pub(super) keywords: Vec<String>,
 }
 
 /// Classification of a plugin root directory against the Agent Plugins 1.0.0 standard.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AgentPluginRootStatus {
+pub(super) enum AgentPluginRootStatus {
     /// Directory does not carry an Agent Plugins `$schema`; legacy providers may inspect it.
     None,
     /// Valid Agent Plugins 1.0.0 package; portable `skills` and `mcp` belong exclusively here.
@@ -89,19 +89,19 @@ pub(crate) enum AgentPluginRootStatus {
 }
 
 /// Context for loading portable components of a validated Agent Plugins 1.0.0 package.
-pub(crate) struct AgentPluginLoadContext<'scope> {
-    pub safe_root: &'scope SafeDir,
-    pub root_dir: &'scope Path,
-    pub plugin_data_dir: &'scope Path,
-    pub level: DiscoveryLevel,
-    pub origin: Option<&'scope str>,
-    pub plugin_id: Option<&'scope str>,
-    pub manifest: &'scope AgentPluginManifest,
-    pub limits: ScanLimits,
+pub(super) struct AgentPluginLoadContext<'scope> {
+    pub(super) safe_root: &'scope SafeDir,
+    pub(super) root_dir: &'scope Path,
+    pub(super) plugin_data_dir: &'scope Path,
+    pub(super) level: DiscoveryLevel,
+    pub(super) origin: Option<&'scope str>,
+    pub(super) plugin_id: Option<&'scope str>,
+    pub(super) manifest: &'scope AgentPluginManifest,
+    pub(super) limits: ScanLimits,
 }
 
 /// Inspect `plugin.json` strictly through `safe_root` without following symlinks.
-pub(crate) fn classify_agent_plugin_root(
+pub(super) fn classify_agent_plugin_root(
     safe_root: &SafeDir,
     max_file_bytes: usize,
 ) -> AgentPluginRootStatus {
@@ -126,7 +126,7 @@ pub(crate) fn classify_agent_plugin_root(
 }
 
 /// Parse and validate a root `plugin.json` against the closed Agent Plugins 1.0.0 manifest schema.
-pub(crate) fn parse_agent_plugin_manifest(raw: &str) -> AgentPluginRootStatus {
+fn parse_agent_plugin_manifest(raw: &str) -> AgentPluginRootStatus {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
         return AgentPluginRootStatus::None;
     };
@@ -242,7 +242,7 @@ pub(crate) fn parse_agent_plugin_manifest(raw: &str) -> AgentPluginRootStatus {
 }
 
 /// Load skills and MCP servers from a validated Agent Plugins 1.0.0 root strictly via `SafeDir`.
-pub(crate) fn load_agent_plugin_components(
+pub(super) fn load_agent_plugin_components(
     load_ctx: &AgentPluginLoadContext<'_>,
     out_skills: &mut Vec<DiscoveredSkillEntry>,
     out_mcps: &mut Vec<McpServerDescriptor>,
@@ -548,11 +548,7 @@ fn validate_agent_skill_name(name: &str, dir_name: &str) -> Result<(), String> {
 }
 
 /// Single-pass non-recursive substitution for `${PLUGIN_ROOT}` and `${PLUGIN_DATA}`.
-pub(crate) fn expand_agent_plugin_vars(
-    input: &str,
-    plugin_root: &str,
-    plugin_data: &str,
-) -> String {
+fn expand_agent_plugin_vars(input: &str, plugin_root: &str, plugin_data: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor: usize = 0;
 
@@ -579,7 +575,7 @@ pub(crate) fn expand_agent_plugin_vars(
 }
 
 /// Deterministic persistent data directory path for an installed Agent Plugin instance.
-pub(crate) fn compute_agent_plugin_data_dir(
+pub(super) fn compute_agent_plugin_data_dir(
     plugins_base_dir: &Path,
     manifest_name: &str,
     instance_key: &str,

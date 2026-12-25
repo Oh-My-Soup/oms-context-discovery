@@ -58,7 +58,7 @@ pub struct CodexEcosystemOutput {
 
 /// Discover declarative Codex configuration from project `.codex/` ancestors and optionally
 /// user `~/.codex/`.
-pub(crate) fn discover_codex_provider(
+pub(super) fn discover_codex_provider(
     ctx: &DiscoveryContext,
     include_user_scopes: bool,
     limits: ScanLimits,

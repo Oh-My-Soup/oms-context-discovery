@@ -64,7 +64,7 @@ pub struct OpencodeEcosystemOutput {
 
 /// Discover declarative `OpenCode` configuration across project ancestors and optionally
 /// user `~/.config/opencode/` (or an explicit `opencode_user_dir` override).
-pub(crate) fn discover_opencode_provider(
+pub(super) fn discover_opencode_provider(
     ctx: &DiscoveryContext,
     include_user_scopes: bool,
     opencode_user_dir: Option<&Path>,
@@ -586,7 +586,7 @@ fn join_optional_rel(prefix: &str, leaf: &str) -> String {
 /// Parse a JSON or JSONC document (supporting `//` line comments, `/* ... */` block comments,
 /// and trailing commas) strictly in pure Rust, also reporting whether active (non-commented)
 /// `{file:...}` tokens appear in the document.
-pub(crate) fn parse_jsonc_document(raw: &str) -> Result<(serde_json::Value, bool), String> {
+fn parse_jsonc_document(raw: &str) -> Result<(serde_json::Value, bool), String> {
     let stripped = strip_jsonc_comments(raw)?;
     let has_active_file_ref = stripped.contains("{file:");
     let normalized = strip_trailing_commas(&stripped);

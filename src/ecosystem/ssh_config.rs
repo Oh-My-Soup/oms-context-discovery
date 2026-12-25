@@ -50,7 +50,7 @@ pub struct SshInventoryResult {
 
 /// Discover read-only SSH host aliases from `~/.ssh/config` and an optional system config
 /// directory (e.g. `/etc/ssh` when explicitly opted in).
-pub(crate) fn discover_ssh_inventory(
+pub(super) fn discover_ssh_inventory(
     ctx: &DiscoveryContext,
     include_user_ssh: bool,
     system_ssh_dir: Option<&Path>,
@@ -368,14 +368,28 @@ fn resolve_confined_include_targets(
             return Vec::new();
         }
     };
+    if report.truncated {
+        warnings.push(format!(
+            "ssh Include glob `{raw_arg}` under `{}` exceeded scan limit; truncating listing",
+            ssh_dir.display()
+        ));
+    }
+
+    // OpenSSH `Include` treats a leading `!` literally, whereas `glob_match` treats leading `!`
+    // as whole-pattern negation (which would match private keys like `id_ed25519` / `id_rsa`).
+    let glob_pattern = if normalized.starts_with('!') {
+        format!("\\{normalized}")
+    } else {
+        normalized.to_owned()
+    };
 
     let mut matched = Vec::new();
     for entry in report.entries {
         match entry.file_type {
-            EntryKind::File if glob_match(normalized, &entry.rel_path) => {
+            EntryKind::File if glob_match(&glob_pattern, &entry.rel_path) => {
                 matched.push(entry.rel_path);
             }
-            EntryKind::Symlink if glob_match(normalized, &entry.rel_path) => {
+            EntryKind::Symlink if glob_match(&glob_pattern, &entry.rel_path) => {
                 warnings.push(format!(
                     "skipping symlinked ssh Include target `{}` under `{}`",
                     entry.rel_path,

@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Scan declarative Markdown agent definitions inside `rel_dir` beneath `safe_anchor`.
-pub(crate) fn scan_agents_dir(
+pub(in crate::ecosystem) fn scan_agents_dir(
     safe_anchor: &SafeDir,
     spec: &SourceSpec<'_>,
     rel_dir: &str,

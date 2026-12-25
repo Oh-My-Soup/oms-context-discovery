@@ -4,37 +4,42 @@
 
 use std::{
     collections::BTreeSet,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use oms_platform_fs_safe::{
-    FsSafeError, SafeDir, WorkspaceBoundary, slash_text, validate_relative_path,
+    FsSafeError, SafeDir, WorkspaceBoundary, WorkspacePathError, normalize_without_parent,
+    slash_text, validate_relative_path,
 };
+use oms_platform_user::canonicalize;
 
 use crate::{
     ecosystem::{
         plugins::{MAX_PLUGIN_ROOTS, PluginDiscoveryOptions},
-        scan::{is_valid_descriptor_name, open_anchor_or_warn},
+        scan::{is_valid_command_or_agent_name, open_anchor_or_warn},
     },
     fs_utils::{
         DiscoveryContext, DiscoveryLevel, SafeTextRead, canonical_dedupe_key, join_fs_rel,
-        read_confined_utf8,
+        normalize_comparison_path, read_confined_utf8,
     },
 };
 
 /// Upper bound on registry entries inspected across a single `installed_plugins.json` (`CS-37`).
 const MAX_REGISTRY_ENTRIES_INSPECTED: usize = MAX_PLUGIN_ROOTS.saturating_mul(8);
 
+/// Upper bound on candidate path components inspected during ancestor prefix matching (`CS-37`).
+const MAX_CANDIDATE_PATH_COMPONENTS: usize = 256;
+
 #[derive(Debug, Clone)]
 pub(super) struct CandidatePluginRoot {
-    pub path: PathBuf,
-    pub plugin_id: Option<String>,
-    pub plugin_name: String,
-    pub version: Option<String>,
-    pub level: DiscoveryLevel,
-    pub origin: String,
-    pub from_marketplace: bool,
-    pub from_extension: bool,
+    pub(super) path: PathBuf,
+    pub(super) plugin_id: Option<String>,
+    pub(super) plugin_name: String,
+    pub(super) version: Option<String>,
+    pub(super) level: DiscoveryLevel,
+    pub(super) origin: String,
+    pub(super) from_marketplace: bool,
+    pub(super) from_extension: bool,
 }
 
 struct RootCollectionState {
@@ -83,10 +88,11 @@ pub(super) fn collect_candidate_roots(
         if !root_state.seen_paths.insert(key) {
             continue;
         }
-        let fallback_name = dir.file_name().map_or_else(
-            || "plugin".to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
+        let fallback_name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| is_valid_plugin_namespace(name))
+            .map_or_else(|| "plugin".to_owned(), ToOwned::to_owned);
         let plugin_name =
             probe_manifest_name(&safe_root, opts.limits.max_file_bytes).unwrap_or(fallback_name);
         let synthetic_id = format!("{plugin_name}@__local__");
@@ -297,13 +303,20 @@ fn load_registry_file(
         if state.ordered.len() >= MAX_PLUGIN_ROOTS || inspected >= MAX_REGISTRY_ENTRIES_INSPECTED {
             break;
         }
-        let Some((plugin_name, _marketplace)) = plugin_id.rsplit_once('@') else {
+        let Some((plugin_name, marketplace)) = plugin_id.rsplit_once('@') else {
             warnings.push(format!(
                 "invalid plugin ID `{plugin_id}` (missing `@marketplace`) in `{}`",
                 full_path.display()
             ));
             continue;
         };
+        if !is_valid_plugin_namespace(plugin_name) || !is_valid_command_or_agent_name(marketplace) {
+            warnings.push(format!(
+                "invalid plugin ID `{plugin_id}` in `{}`: plugin name and marketplace must be valid non-empty identifiers without `:`",
+                full_path.display()
+            ));
+            continue;
+        }
         if state.seen_plugin_ids.contains(plugin_id) {
             continue;
         }
@@ -563,11 +576,7 @@ fn verify_trusted_plugin_cache_dir(
     candidate: &Path,
 ) -> Result<PathBuf, ConfinementError> {
     let cache_dir = home_dir.join(".oms").join("plugins").join("cache");
-    let boundary = WorkspaceBoundary::new(&cache_dir)
-        .map_err(|error| ConfinementError::Blocked(error.to_string()))?;
-    let Ok(relative) = boundary.relative_without_io(candidate) else {
-        return Err(ConfinementError::OutsideBoundary);
-    };
+    let relative = relative_beneath_confined_root(&cache_dir, candidate)?;
     if relative.as_os_str().is_empty() {
         return Err(ConfinementError::Blocked(
             "installPath must point to a plugin subdirectory inside the plugin cache".to_owned(),
@@ -591,11 +600,7 @@ fn verify_confined_dir_no_symlinks(
     candidate: &Path,
     allow_root_itself: bool,
 ) -> Result<PathBuf, ConfinementError> {
-    let boundary = WorkspaceBoundary::new(root_dir)
-        .map_err(|error| ConfinementError::Blocked(error.to_string()))?;
-    let Ok(relative) = boundary.relative_without_io(candidate) else {
-        return Err(ConfinementError::OutsideBoundary);
-    };
+    let relative = relative_beneath_confined_root(root_dir, candidate)?;
     let safe_root =
         SafeDir::open(root_dir).map_err(|error| ConfinementError::Blocked(error.to_string()))?;
     if relative.as_os_str().is_empty() {
@@ -615,6 +620,76 @@ fn verify_confined_dir_no_symlinks(
         .list_dir_page_bounded(&normalized_rel, 1)
         .map_err(|error| ConfinementError::Blocked(error.to_string()))?;
     Ok(join_fs_rel(root_dir, &normalized_rel))
+}
+
+/// Compute the suffix of `candidate` beneath `root_dir`, rejecting `..` and NUL bytes first.
+///
+/// Falls back to matching the shortest ancestor prefix of `candidate` whose canonical path equals
+/// `canonicalize(root_dir)` so non-canonical OS parent prefixes (such as macOS `/var` ->
+/// `/private/var` or Windows 8.3 short paths) resolve cleanly while any symlinks beneath `root_dir`
+/// stay in the returned suffix and are hard-blocked by `SafeDir`.
+fn relative_beneath_confined_root(
+    root_dir: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, ConfinementError> {
+    if candidate.to_str().is_some_and(|text| text.contains('\0')) {
+        return Err(ConfinementError::Blocked(
+            "path must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if !candidate.is_absolute() {
+        return Err(ConfinementError::OutsideBoundary);
+    }
+    let normalized = normalize_without_parent(candidate)
+        .map_err(|error| ConfinementError::Blocked(error.to_string()))?;
+
+    let boundary = WorkspaceBoundary::new(root_dir)
+        .map_err(|error| ConfinementError::Blocked(error.to_string()))?;
+    match boundary.relative_without_io(&normalized) {
+        Ok(relative) => return Ok(relative),
+        Err(WorkspacePathError::OutsideRoot { .. }) => {}
+        Err(error) => return Err(ConfinementError::Blocked(error.to_string())),
+    }
+
+    let target_canonical = match canonicalize(root_dir) {
+        Ok(resolved) => normalize_comparison_path(&resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfinementError::OutsideBoundary);
+        }
+        Err(error) => return Err(ConfinementError::Blocked(error.to_string())),
+    };
+
+    let components: Vec<Component<'_>> = normalized.components().collect();
+    if components.len() > MAX_CANDIDATE_PATH_COMPONENTS {
+        return Err(ConfinementError::Blocked(format!(
+            "path exceeds maximum component depth of {MAX_CANDIDATE_PATH_COMPONENTS}"
+        )));
+    }
+
+    let mut prefix_path = PathBuf::new();
+    for (idx, component) in components.iter().enumerate() {
+        prefix_path.push(component);
+        if !prefix_path.has_root() {
+            continue;
+        }
+        match canonicalize(&prefix_path) {
+            Ok(canon_prefix) if normalize_comparison_path(&canon_prefix) == target_canonical => {
+                let mut relative = PathBuf::new();
+                for suffix_component in components.get(idx.saturating_add(1)..).unwrap_or(&[]) {
+                    relative.push(suffix_component);
+                }
+                return Ok(relative);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    Err(ConfinementError::OutsideBoundary)
+}
+
+fn is_valid_plugin_namespace(name: &str) -> bool {
+    is_valid_command_or_agent_name(name) && !name.contains(':')
 }
 
 fn resolve_confined_rel_dir_in_root(root_dir: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -660,9 +735,7 @@ fn probe_manifest_name(safe_root: &SafeDir, max_file_bytes: usize) -> Option<Str
                     .and_then(|obj| obj.get("name"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
-                    .filter(|val| {
-                        is_valid_descriptor_name(val) && !val.chars().any(char::is_whitespace)
-                    })
+                    .filter(|val| is_valid_plugin_namespace(val))
                 {
                     return Some(name.to_owned());
                 }
