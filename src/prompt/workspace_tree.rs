@@ -98,6 +98,9 @@ pub(super) fn build_unrestricted_workspace_tree(
         .strip_prefix(ctx.workspace_root())
         .map(forward_slash_display);
     report.entries.retain(|entry| {
+        if restricted.is_empty() {
+            return true;
+        }
         cwd_in_workspace.as_ref().is_ok_and(|cwd| {
             !restricted.is_restricted_relative(&join_rel_path(cwd, &entry.rel_path))
         })

@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     context::{
-        AtImportConfig, RestrictedPathMatcher, at_import::format_at_import_warning,
-        expand_at_imports_with_restricted_paths,
+        AtImportConfig, RestrictedPathMatcher,
+        at_import::{expand_unrestricted_at_imports, format_at_import_warning},
     },
     error::ContextDiscoveryError,
     fs_utils::{
@@ -173,7 +173,7 @@ pub fn discover_system_prompt_override_with_restricted_paths(
         })
         .collect();
 
-    let restricted = RestrictedPathMatcher::new(workspace_root, restricted_paths);
+    let restricted = RestrictedPathMatcher::for_context(ctx, restricted_paths);
     let import_policy = OverrideImportPolicy {
         at_import_config,
         restricted_paths,
@@ -237,7 +237,7 @@ pub fn discover_append_system_prompt_with_restricted_paths(
 ) -> Result<Option<(PathBuf, String)>, ContextDiscoveryError> {
     let ancestors = ctx.project_ancestors();
     let workspace_root = ctx.workspace_root();
-    let restricted = RestrictedPathMatcher::new(workspace_root, restricted_paths);
+    let restricted = RestrictedPathMatcher::for_context(ctx, restricted_paths);
 
     for ancestor in &ancestors {
         for dot_dir in [".oms", ".agents", ".agent"] {
@@ -249,12 +249,12 @@ pub fn discover_append_system_prompt_with_restricted_paths(
                 max_file_bytes,
                 warnings,
             ) {
-                let expanded = expand_at_imports_with_restricted_paths(
+                let expanded = expand_unrestricted_at_imports(
                     &raw,
                     &path,
                     workspace_root,
                     at_import_config,
-                    restricted_paths,
+                    &restricted,
                 )?;
                 for import_warn in &expanded.warnings {
                     warnings.push(format_at_import_warning("APPEND_SYSTEM.md", import_warn));
@@ -285,6 +285,18 @@ pub fn discover_title_system_prompt(
     max_file_bytes: usize,
     warnings: &mut Vec<String>,
 ) -> TitleSystemPrompt {
+    discover_title_system_prompt_with_restricted_paths(ctx, max_file_bytes, &[], warnings)
+}
+
+/// Like [`discover_title_system_prompt`], skipping unread any file matching `restricted_paths`
+/// (`R13`, `CS-48`).
+pub fn discover_title_system_prompt_with_restricted_paths(
+    ctx: &DiscoveryContext,
+    max_file_bytes: usize,
+    restricted_paths: &[String],
+    warnings: &mut Vec<String>,
+) -> TitleSystemPrompt {
+    let restricted = RestrictedPathMatcher::for_context(ctx, restricted_paths);
     let effective_limit = if max_file_bytes == 0 {
         DEFAULT_MAX_FILE_BYTES
     } else {
@@ -293,7 +305,8 @@ pub fn discover_title_system_prompt(
 
     for ancestor in ctx.project_ancestors() {
         for dot_dir in [".oms", ".agents", ".agent"] {
-            if let Some((path, content)) = read_non_empty_override(
+            if let Some((path, content)) = read_unrestricted_override(
+                &restricted,
                 &ancestor.dir,
                 dot_dir,
                 "TITLE_SYSTEM.md",
@@ -312,9 +325,14 @@ pub fn discover_title_system_prompt(
     }
 
     if let Some(ref agent_dir) = ctx.agent_dir {
-        if let Some((path, content)) =
-            read_non_empty_override(agent_dir, "", "TITLE_SYSTEM.md", effective_limit, warnings)
-        {
+        if let Some((path, content)) = read_unrestricted_override(
+            &restricted,
+            agent_dir,
+            "",
+            "TITLE_SYSTEM.md",
+            effective_limit,
+            warnings,
+        ) {
             let content_digest = ContentDigest::sha256_of(content.as_bytes());
             return TitleSystemPrompt {
                 content,
@@ -412,12 +430,12 @@ pub(super) fn resolve_append_prompt(
                         .is_ok()
                 });
                 let expanded = if let Some(canonical_path) = canonical_in_workspace {
-                    let result = expand_at_imports_with_restricted_paths(
+                    let result = expand_unrestricted_at_imports(
                         &raw,
                         &canonical_path,
                         ctx.workspace_root(),
                         import_policy.at_import_config,
-                        import_policy.restricted_paths,
+                        import_policy.restricted,
                     )?;
                     for import_warn in &result.warnings {
                         warnings.push(format_at_import_warning("CLI append", import_warn));
@@ -607,12 +625,12 @@ fn probe_system_override_dirs(
             warnings,
         ) {
             let content = if let Some(root) = workspace_root {
-                let expanded = expand_at_imports_with_restricted_paths(
+                let expanded = expand_unrestricted_at_imports(
                     &raw,
                     &path,
                     root,
                     import_policy.at_import_config,
-                    import_policy.restricted_paths,
+                    import_policy.restricted,
                 )?;
                 for import_warn in &expanded.warnings {
                     warnings.push(format_at_import_warning("SYSTEM.md", import_warn));

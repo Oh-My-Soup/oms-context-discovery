@@ -56,8 +56,9 @@ pub use prompt::{
     compose_append_prompt, discover_append_system_prompt,
     discover_append_system_prompt_with_restricted_paths, discover_system_prompt_override,
     discover_system_prompt_override_with_restricted_paths, discover_title_system_prompt,
-    format_bytes, format_millicores, format_unix_secs_utc, match_model_override,
-    parse_linux_meminfo_total_bytes, read_cgroup_limits_from_root, resolve_personality_block,
+    discover_title_system_prompt_with_restricted_paths, format_bytes, format_millicores,
+    format_unix_secs_utc, match_model_override, parse_linux_meminfo_total_bytes,
+    read_cgroup_limits_from_root, resolve_personality_block,
 };
 pub use rules::{
     BUILTIN_DEFAULTS_PROVIDER_ID, BUILTIN_RULE_SOURCES, BucketRulesOptions, BuiltinRuleSource,

@@ -769,10 +769,36 @@ fn an_entry_restricts_at_least_what_its_text_can_mean() {
     ] {
         assert!(restricts(entry, path), "`{entry}` must restrict `{path}`");
     }
+}
 
-    // The folder above the wildcard bounds the restriction.
-    assert!(!restricts("docs/**/keys", "src/readme.md"));
-    assert!(!restricts("app/[id]", "src/readme.md"));
+#[test]
+fn a_wildcard_entry_matches_names_and_not_whole_folders() {
+    for (entry, restricted, open) in [
+        ("*.env", "prod.env", "AGENTS.md"),
+        ("*.env", "deploy/PROD.env", "deploy/readme.md"),
+        (".env*", ".env.local/x", ".oms/SYSTEM.md"),
+        ("*.{env,pem}", "keys/root.pem", "keys/readme.md"),
+        ("config/*.env", "config/prod.env", "config/readme.md"),
+        (
+            "docs/private-?.md",
+            "docs/private-1.md",
+            "docs/private-10.md",
+        ),
+        ("docs/**/keys", "docs/keys", "docs/readme.md"),
+        ("docs/**.env", "docs/a/prod.env", "docs/readme.md"),
+        ("docs/a**b", "docs/a1/x/b", "docs/readme.md"),
+        ("app/[id]/key.md", "app/[id]/key.md", "app/[id]/page.md"),
+        ("app/[id]/key.md", "app/i/key.md", "app/users/key.md"),
+        ("log[!a]", "logB", "loga"),
+        ("a[b", "a[b/x", "ab"),
+        // An accent can be a character of its own.
+        ("caf?.md", "cafe\u{301}.md", "tea.md"),
+        // Malformed, so it is not certain what it matches.
+        ("docs/[*", "docs/x", "src/x"),
+    ] {
+        assert!(restricts(entry, restricted), "`{entry}`: `{restricted}`");
+        assert!(!restricts(entry, open), "`{entry}` must leave `{open}`");
+    }
 }
 
 #[cfg(windows)]
@@ -785,6 +811,14 @@ fn windows_entries_without_a_certain_drive_restrict_everything() {
         r"\\server\share\secrets",
     ] {
         assert!(restricts(entry, "public/readme.md"), "{entry}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_pattern_finds_the_other_windows_names_of_a_file() {
+    for path in ["prod.env.", "prod.env ", "prod.env::$DATA", "PROD~1.ENV"] {
+        assert!(restricts("*.env", path), "{path}");
     }
 }
 
@@ -848,6 +882,32 @@ fn a_restricted_link_restricts_the_folder_it_points_to() {
     )
     .expect("expand");
     assert_eq!(expanded.content, "@data/real/key.md PUBLIC_DATA");
+}
+
+#[test]
+fn a_link_is_found_by_every_spelling_of_its_entry() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    write_file(&repo.join("vault/key.md"), "LINKED_SECRET");
+    fs::create_dir_all(repo.join("links")).expect("create folder");
+    link_folder(&repo.join("vault"), &repo.join("links"), "caf\u{e9}");
+
+    for entry in [
+        "links/cafe\u{301}",
+        "links/c*",
+        "LINKS/*/key.md",
+        "l*/caf\u{e9}/**/key.md",
+    ] {
+        let expanded = expand_at_imports_with_restricted_paths(
+            "@vault/key.md",
+            &repo.join("AGENTS.md"),
+            &repo,
+            AtImportConfig::default(),
+            &[entry.to_owned()],
+        )
+        .expect("expand");
+        assert_eq!(expanded.content, "@vault/key.md", "{entry}");
+    }
 }
 
 #[test]

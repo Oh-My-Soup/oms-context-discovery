@@ -118,6 +118,18 @@ pub fn expand_at_imports_with_restricted_paths(
     config: AtImportConfig,
     restricted_paths: &[String],
 ) -> Result<AtImportResult, ContextDiscoveryError> {
+    let restricted = RestrictedPathMatcher::new(workspace_root, restricted_paths);
+    expand_unrestricted_at_imports(content, source_file, workspace_root, config, &restricted)
+}
+
+/// Like [`expand_at_imports_with_restricted_paths`] with a matcher that exists already.
+pub(crate) fn expand_unrestricted_at_imports(
+    content: &str,
+    source_file: &Path,
+    workspace_root: &Path,
+    config: AtImportConfig,
+    restricted: &RestrictedPathMatcher,
+) -> Result<AtImportResult, ContextDiscoveryError> {
     let canonical_root =
         canonicalize(workspace_root).map_err(|source| ContextDiscoveryError::InvalidDirectory {
             path: workspace_root.to_path_buf(),
@@ -125,14 +137,13 @@ pub fn expand_at_imports_with_restricted_paths(
         })?;
     let safe_root = SafeDir::open(&canonical_root)?;
     let boundary = WorkspaceBoundary::new(&canonical_root)?;
-    let restricted = RestrictedPathMatcher::new(workspace_root, restricted_paths);
 
     let source_rel =
         resolve_initial_rel_path(source_file, workspace_root, &canonical_root, &boundary);
     let mut state = ExpansionState {
         safe_root: &safe_root,
         boundary: &boundary,
-        restricted: &restricted,
+        restricted,
         config,
         expansions: 0,
         used_bytes: content.len(),
