@@ -199,7 +199,7 @@ enum ScannedPromptCandidate {
     Active(Box<PromptTemplate>),
     Disabled {
         name: String,
-        source: DiscoverySource,
+        source: Box<DiscoverySource>,
     },
 }
 
@@ -659,7 +659,10 @@ fn parse_prompt_template_markdown(
         .and_then(FrontmatterValue::as_bool)
         == Some(false)
     {
-        return Some(ScannedPromptCandidate::Disabled { name, source });
+        return Some(ScannedPromptCandidate::Disabled {
+            name,
+            source: Box::new(source),
+        });
     }
 
     if parsed.body.trim().is_empty() {
@@ -761,7 +764,7 @@ fn resolve_prompt_candidates(
     for candidate in candidates {
         match candidate {
             ScannedPromptCandidate::Disabled { name, source } => {
-                winners.entry(name).or_insert(source);
+                winners.entry(name).or_insert(*source);
             }
             ScannedPromptCandidate::Active(template) => {
                 if let Some(winner_source) = winners.get(&template.name) {
