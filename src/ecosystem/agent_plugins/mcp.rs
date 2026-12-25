@@ -19,7 +19,7 @@ use crate::{
             McpHeaderPolicy, McpServerDescriptor, McpTransportKind,
         },
     },
-    fs_utils::{SafeTextRead, forward_slash_display, join_fs_rel, read_confined_utf8},
+    fs_utils::{ConfinedDirRef, SafeTextRead, forward_slash_display, join_fs_rel},
 };
 
 const STDIO_FIELDS: &[&str] = &["type", "command", "args", "env", "cwd"];
@@ -32,11 +32,10 @@ pub(super) fn load_agent_plugin_mcp(
     warnings: &mut Vec<String>,
 ) {
     let plugin_name = &load_ctx.manifest.name;
-    let raw = match read_confined_utf8(
-        load_ctx.safe_root,
-        "mcp.json",
-        load_ctx.limits.max_file_bytes,
-    ) {
+    let raw = match load_ctx
+        .safe_root
+        .read_utf8("mcp.json", load_ctx.limits.max_file_bytes)
+    {
         SafeTextRead::Missing => return,
         SafeTextRead::Blocked { reason } => {
             warnings.push(format!(
@@ -249,7 +248,7 @@ fn parse_agent_plugin_stdio(
 }
 
 fn validate_and_resolve_agent_plugin_cwd(
-    safe_root: &SafeDir,
+    safe_root: ConfinedDirRef<'_>,
     raw_cwd: &str,
     root_dir: &Path,
     data_dir: &Path,
@@ -301,7 +300,12 @@ fn verify_optional_data_root(data_dir: &Path, rel_subpath: Option<&str>) -> Resu
     match SafeDir::open(data_dir) {
         Ok(safe_data) => {
             if let Some(sub) = rel_subpath {
-                verify_confined_relative_target(&safe_data, sub, "cwd", true)?;
+                verify_confined_relative_target(
+                    ConfinedDirRef::from(&safe_data),
+                    sub,
+                    "cwd",
+                    true,
+                )?;
             }
             Ok(())
         }
@@ -314,7 +318,7 @@ fn verify_optional_data_root(data_dir: &Path, rel_subpath: Option<&str>) -> Resu
 }
 
 fn verify_confined_relative_target(
-    safe_root: &SafeDir,
+    safe_root: ConfinedDirRef<'_>,
     normalized_rel: &str,
     field_name: &str,
     expect_dir: bool,

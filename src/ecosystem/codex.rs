@@ -18,6 +18,7 @@ use crate::{
         mcp_json::{
             collect_env_var_refs, resolve_relative_stdio_command, resolve_relative_stdio_cwd,
         },
+        redaction::redact_string_for_display,
         scan::{
             ScanLimits, SkillScanOptions, SourceSpec, build_declarative_settings,
             open_anchor_or_warn, scan_agents_dir, scan_ecosystem_skills_dir, scan_instructions_dir,
@@ -217,8 +218,9 @@ fn load_codex_config_toml(
     let parsed_toml: toml::Value = match toml::from_str(&content) {
         Ok(value) => value,
         Err(error) => {
+            let reason = redact_string_for_display(error.message());
             output.warnings.push(format!(
-                "invalid TOML in codex config `{}`: {error}",
+                "invalid TOML in codex config `{}`: {reason}",
                 full_path.display()
             ));
             return;

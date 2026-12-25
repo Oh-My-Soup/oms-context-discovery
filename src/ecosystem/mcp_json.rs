@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-use oms_platform_fs_safe::{SafeDir, validate_relative_path};
+use oms_platform_fs_safe::validate_relative_path;
 
 use crate::{
     ecosystem::{
@@ -23,8 +23,8 @@ use crate::{
         },
     },
     fs_utils::{
-        DiscoveryContext, DiscoveryLevel, SafeTextRead, forward_slash_display, join_fs_rel,
-        read_confined_utf8,
+        ConfinedDirRef, DiscoveryContext, DiscoveryLevel, SafeTextRead, forward_slash_display,
+        join_fs_rel,
     },
 };
 
@@ -147,8 +147,8 @@ pub(super) fn discover_native_and_standalone_mcp_json(
 /// Read and parse a single confined MCP JSON file beneath `safe_anchor`.
 ///
 /// Returns `true` if the file existed and contributed at least one server descriptor.
-pub(super) fn load_mcp_json_file(
-    safe_anchor: &SafeDir,
+pub(super) fn load_mcp_json_file<'a>(
+    safe_anchor: impl Into<ConfinedDirRef<'a>>,
     spec: &SourceSpec<'_>,
     rel_file: &str,
     allow_flat_map: bool,
@@ -156,8 +156,9 @@ pub(super) fn load_mcp_json_file(
     out: &mut Vec<McpServerDescriptor>,
     warnings: &mut Vec<String>,
 ) -> bool {
+    let safe_anchor = safe_anchor.into();
     let full_path = join_fs_rel(spec.anchor_dir, rel_file);
-    let content = match read_confined_utf8(safe_anchor, rel_file, spec.limits.max_file_bytes) {
+    let content = match safe_anchor.read_utf8(rel_file, spec.limits.max_file_bytes) {
         SafeTextRead::Missing => return false,
         SafeTextRead::Blocked { reason } => {
             warnings.push(format!(

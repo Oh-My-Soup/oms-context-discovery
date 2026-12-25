@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use oms_platform_fs_safe::{EntryKind, SafeDir, validate_relative_path};
+use oms_platform_fs_safe::{EntryKind, validate_relative_path};
 
 use self::roots::{CandidatePluginRoot, collect_candidate_roots};
 use crate::{
@@ -24,8 +24,7 @@ use crate::{
         mcp_json::{McpParseOptions, load_mcp_json_file, parse_mcp_server_map},
         scan::{
             CommandScanOptions, ScanLimits, SkillScanOptions, SourceSpec, is_valid_descriptor_name,
-            open_anchor_or_warn, scan_agents_dir, scan_ecosystem_commands_dir,
-            scan_ecosystem_skills_dir,
+            scan_agents_dir, scan_ecosystem_commands_dir, scan_ecosystem_skills_dir,
         },
         types::{
             DiscoveredAgentDescriptor, DiscoveredCommandEntry, DiscoveredSkillEntry,
@@ -33,7 +32,7 @@ use crate::{
             PluginManifestDescriptor, PluginManifestFormat,
         },
     },
-    fs_utils::{DiscoveryContext, SafeTextRead, forward_slash_display, read_confined_utf8},
+    fs_utils::{ConfinedDirRef, DiscoveryContext, SafeTextRead, forward_slash_display},
     prompts::{PromptTemplate, scan_prompt_templates_dir},
 };
 
@@ -94,13 +93,9 @@ pub(super) fn discover_plugins_provider(
             ));
             break;
         }
-        let Some(safe_root) =
-            open_anchor_or_warn(&candidate.path, "plugin root", &mut output.warnings)
-        else {
-            continue;
-        };
+        let safe_root = candidate.confined.as_ref();
 
-        let status = classify_agent_plugin_root(&safe_root, opts.limits.max_file_bytes);
+        let status = classify_agent_plugin_root(safe_root, opts.limits.max_file_bytes);
         let legacy_portable_allowed = match &status {
             AgentPluginRootStatus::None => true,
             AgentPluginRootStatus::Invalid { reason } => {
@@ -130,7 +125,7 @@ pub(super) fn discover_plugins_provider(
                         &instance_key,
                     );
                     let load_ctx = AgentPluginLoadContext {
-                        safe_root: &safe_root,
+                        safe_root,
                         root_dir: &candidate.path,
                         plugin_data_dir: &data_dir,
                         level: candidate.level,
@@ -153,7 +148,7 @@ pub(super) fn discover_plugins_provider(
 
         if candidate.from_extension && enable_oms_plugins {
             load_oms_extension_package(
-                &safe_root,
+                safe_root,
                 &candidate,
                 legacy_portable_allowed,
                 opts.limits,
@@ -163,7 +158,7 @@ pub(super) fn discover_plugins_provider(
 
         if candidate.from_marketplace && enable_claude_plugins {
             load_claude_marketplace_plugin(
-                &safe_root,
+                safe_root,
                 &candidate,
                 legacy_portable_allowed,
                 opts.limits,
@@ -176,7 +171,7 @@ pub(super) fn discover_plugins_provider(
 }
 
 fn load_oms_extension_package(
-    safe_root: &SafeDir,
+    safe_root: ConfinedDirRef<'_>,
     candidate: &CandidatePluginRoot,
     portable_allowed: bool,
     limits: ScanLimits,
@@ -328,13 +323,13 @@ struct PackageJsonMeta {
 }
 
 fn read_declarative_package_json(
-    safe_root: &SafeDir,
+    safe_root: ConfinedDirRef<'_>,
     root_dir: &Path,
     max_file_bytes: usize,
     warnings: &mut Vec<String>,
 ) -> Option<PackageJsonMeta> {
     let SafeTextRead::Loaded { content, truncated } =
-        read_confined_utf8(safe_root, "package.json", max_file_bytes)
+        safe_root.read_utf8("package.json", max_file_bytes)
     else {
         return None;
     };
@@ -408,7 +403,7 @@ fn is_valid_package_segment(segment: &str) -> bool {
 }
 
 fn load_claude_marketplace_plugin(
-    safe_root: &SafeDir,
+    safe_root: ConfinedDirRef<'_>,
     candidate: &CandidatePluginRoot,
     portable_allowed: bool,
     limits: ScanLimits,
@@ -641,7 +636,7 @@ fn load_claude_marketplace_plugin(
 }
 
 fn read_marketplace_root_manifest(
-    safe_root: &SafeDir,
+    safe_root: ConfinedDirRef<'_>,
     plugin_name: &str,
     max_file_bytes: usize,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -671,7 +666,7 @@ fn read_marketplace_root_manifest(
 }
 
 struct ClaudePluginMcpCtx<'scope> {
-    safe_root: &'scope SafeDir,
+    safe_root: ConfinedDirRef<'scope>,
     spec: &'scope SourceSpec<'scope>,
     active_manifest: Option<&'scope serde_json::Map<String, serde_json::Value>>,
     manifest_file_path: &'scope Path,
@@ -841,12 +836,11 @@ fn normalize_plugin_rel_dir(raw_path: &str) -> Result<String, ()> {
 }
 
 fn read_json_object_confined(
-    safe_root: &SafeDir,
+    safe_root: ConfinedDirRef<'_>,
     rel_path: &str,
     max_file_bytes: usize,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let SafeTextRead::Loaded { content, truncated } =
-        read_confined_utf8(safe_root, rel_path, max_file_bytes)
+    let SafeTextRead::Loaded { content, truncated } = safe_root.read_utf8(rel_path, max_file_bytes)
     else {
         return None;
     };

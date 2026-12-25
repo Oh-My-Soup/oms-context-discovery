@@ -17,7 +17,7 @@ use crate::{
     },
     frontmatter::{FrontmatterValue, parse_frontmatter},
     fs_utils::{
-        DiscoveryLevel, SafeTextRead, join_fs_rel, join_rel_path, list_confined_subdir,
+        ConfinedDirRef, DiscoveryLevel, SafeTextRead, join_fs_rel, join_rel_path,
         open_confined_anchor, read_confined_utf8, walk_confined_subdir,
     },
 };
@@ -152,7 +152,7 @@ pub(super) fn scan_instructions_dir(
         exclude_patterns: Vec::new(),
         respect_gitignore_names: false,
     };
-    let report = match walk_confined_subdir(safe_anchor, spec.anchor_dir, rel_dir, &walk_cfg) {
+    let report = match walk_confined_subdir(safe_anchor, rel_dir, &walk_cfg) {
         Ok(Some(walk_report)) => walk_report,
         Ok(None) => return,
         Err(reason) => {
@@ -211,8 +211,8 @@ pub(super) struct SkillScanOptions<'scope> {
 }
 
 /// Scan `SKILL.md` subdirectories strictly inside `rel_dir` beneath `safe_anchor`.
-pub(super) fn scan_ecosystem_skills_dir(
-    safe_anchor: &SafeDir,
+pub(super) fn scan_ecosystem_skills_dir<'a>(
+    safe_anchor: impl Into<ConfinedDirRef<'a>>,
     spec: &SourceSpec<'_>,
     rel_dir: &str,
     opts: SkillScanOptions<'_>,
@@ -222,9 +222,9 @@ pub(super) fn scan_ecosystem_skills_dir(
     if out.len() >= MAX_ECOSYSTEM_SKILLS {
         return;
     }
+    let safe_anchor = safe_anchor.into();
     let display_dir = join_fs_rel(spec.anchor_dir, rel_dir);
-    let entries = match list_confined_subdir(safe_anchor, rel_dir, spec.limits.max_entries_per_dir)
-    {
+    let entries = match safe_anchor.list_subdir(rel_dir, spec.limits.max_entries_per_dir) {
         Ok(Some((list, truncated))) => {
             if truncated {
                 warnings.push(format!(
@@ -291,7 +291,7 @@ pub(super) fn scan_ecosystem_skills_dir(
 }
 
 fn load_ecosystem_skill_entry(
-    safe_anchor: &SafeDir,
+    safe_anchor: ConfinedDirRef<'_>,
     spec: &SourceSpec<'_>,
     skill_rel_dir: &str,
     require_description: bool,
@@ -306,8 +306,7 @@ fn load_ecosystem_skill_entry(
     let skill_file_rel = join_rel_path(skill_rel_dir, "SKILL.md");
     let skill_file = skill_dir.join("SKILL.md");
 
-    let content = match read_confined_utf8(safe_anchor, &skill_file_rel, spec.limits.max_file_bytes)
-    {
+    let content = match safe_anchor.read_utf8(&skill_file_rel, spec.limits.max_file_bytes) {
         SafeTextRead::Missing => return,
         SafeTextRead::Blocked { reason } => {
             warnings.push(format!(
@@ -416,8 +415,8 @@ pub(super) struct CommandScanOptions<'scope> {
 
 /// Scan declarative Markdown slash commands inside `rel_dir` using `walk_confined` (zero
 /// executable JS/TS/shell files, `R16`).
-pub(super) fn scan_ecosystem_commands_dir(
-    safe_anchor: &SafeDir,
+pub(super) fn scan_ecosystem_commands_dir<'a>(
+    safe_anchor: impl Into<ConfinedDirRef<'a>>,
     spec: &SourceSpec<'_>,
     rel_dir: &str,
     opts: CommandScanOptions<'_>,
@@ -427,6 +426,7 @@ pub(super) fn scan_ecosystem_commands_dir(
     if out.len() >= MAX_ECOSYSTEM_COMMANDS {
         return;
     }
+    let safe_anchor = safe_anchor.into();
     let display_dir = join_fs_rel(spec.anchor_dir, rel_dir);
     let walk_cfg = WalkConfig {
         max_depth: if opts.recursive {
@@ -440,7 +440,7 @@ pub(super) fn scan_ecosystem_commands_dir(
         exclude_patterns: Vec::new(),
         respect_gitignore_names: false,
     };
-    let report = match walk_confined_subdir(safe_anchor, spec.anchor_dir, rel_dir, &walk_cfg) {
+    let report = match safe_anchor.walk_subdir(rel_dir, &walk_cfg) {
         Ok(Some(walk_report)) => walk_report,
         Ok(None) => return,
         Err(reason) => {
@@ -494,7 +494,7 @@ pub(super) fn scan_ecosystem_commands_dir(
         };
         let full_rel = join_rel_path(rel_dir, &entry_rel);
         let file_path = join_fs_rel(spec.anchor_dir, &full_rel);
-        match read_confined_utf8(safe_anchor, &full_rel, spec.limits.max_file_bytes) {
+        match safe_anchor.read_utf8(&full_rel, spec.limits.max_file_bytes) {
             SafeTextRead::Missing => {}
             SafeTextRead::Blocked { reason } => {
                 warnings.push(format!(

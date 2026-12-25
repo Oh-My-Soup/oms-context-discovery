@@ -2,7 +2,7 @@
 //! (`agents/*.md`) across ecosystems (`CS-37`, `CS-48`, `R16`).
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig};
+use oms_platform_fs_safe::{EntryKind, WalkConfig};
 
 use crate::{
     ecosystem::{
@@ -14,14 +14,12 @@ use crate::{
         types::{DiscoveredAgentDescriptor, DiscoverySource, MAX_ECOSYSTEM_AGENTS},
     },
     frontmatter::{FrontmatterValue, parse_frontmatter},
-    fs_utils::{
-        SafeTextRead, join_fs_rel, join_rel_path, read_confined_utf8, walk_confined_subdir,
-    },
+    fs_utils::{ConfinedDirRef, SafeTextRead, join_fs_rel, join_rel_path},
 };
 
 /// Scan declarative Markdown agent definitions inside `rel_dir` beneath `safe_anchor`.
-pub(in crate::ecosystem) fn scan_agents_dir(
-    safe_anchor: &SafeDir,
+pub(in crate::ecosystem) fn scan_agents_dir<'a>(
+    safe_anchor: impl Into<ConfinedDirRef<'a>>,
     spec: &SourceSpec<'_>,
     rel_dir: &str,
     strip_claude_model_dialect: bool,
@@ -32,6 +30,7 @@ pub(in crate::ecosystem) fn scan_agents_dir(
     if out.len() >= MAX_ECOSYSTEM_AGENTS {
         return;
     }
+    let safe_anchor = safe_anchor.into();
     let display_dir = join_fs_rel(spec.anchor_dir, rel_dir);
     let walk_cfg = WalkConfig {
         max_depth: MAX_DESCRIPTOR_WALK_DEPTH,
@@ -41,7 +40,7 @@ pub(in crate::ecosystem) fn scan_agents_dir(
         exclude_patterns: Vec::new(),
         respect_gitignore_names: false,
     };
-    let report = match walk_confined_subdir(safe_anchor, spec.anchor_dir, rel_dir, &walk_cfg) {
+    let report = match safe_anchor.walk_subdir(rel_dir, &walk_cfg) {
         Ok(Some(walk_report)) => walk_report,
         Ok(None) => return,
         Err(reason) => {
@@ -87,7 +86,7 @@ pub(in crate::ecosystem) fn scan_agents_dir(
         let fallback_name = without_ext.replace('/', ":");
         let full_rel = join_rel_path(rel_dir, &entry_rel);
         let file_path = join_fs_rel(spec.anchor_dir, &full_rel);
-        match read_confined_utf8(safe_anchor, &full_rel, spec.limits.max_file_bytes) {
+        match safe_anchor.read_utf8(&full_rel, spec.limits.max_file_bytes) {
             SafeTextRead::Missing => {}
             SafeTextRead::Blocked { reason } => {
                 warnings.push(format!(

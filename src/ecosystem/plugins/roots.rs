@@ -5,6 +5,7 @@
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use oms_platform_fs_safe::{
@@ -19,8 +20,8 @@ use crate::{
         scan::{is_valid_command_or_agent_name, open_anchor_or_warn},
     },
     fs_utils::{
-        DiscoveryContext, DiscoveryLevel, SafeTextRead, canonical_dedupe_key, join_fs_rel,
-        normalize_comparison_path, read_confined_utf8,
+        ConfinedDir, ConfinedDirRef, DiscoveryContext, DiscoveryLevel, SafeTextRead,
+        canonical_dedupe_key, join_fs_rel, normalize_comparison_path, read_confined_utf8,
     },
 };
 
@@ -30,9 +31,9 @@ const MAX_REGISTRY_ENTRIES_INSPECTED: usize = MAX_PLUGIN_ROOTS.saturating_mul(8)
 /// Upper bound on candidate path components inspected during ancestor prefix matching (`CS-37`).
 const MAX_CANDIDATE_PATH_COMPONENTS: usize = 256;
 
-#[derive(Debug, Clone)]
 pub(super) struct CandidatePluginRoot {
     pub(super) path: PathBuf,
+    pub(super) confined: ConfinedDir,
     pub(super) plugin_id: Option<String>,
     pub(super) plugin_name: String,
     pub(super) version: Option<String>,
@@ -58,7 +59,7 @@ struct RegistryLoadSpec<'scope> {
 }
 
 struct SettingsExtSpec<'scope> {
-    safe_anchor: &'scope SafeDir,
+    safe_anchor: &'scope Arc<SafeDir>,
     anchor_dir: &'scope Path,
     rel_path: &'scope str,
     level: DiscoveryLevel,
@@ -84,6 +85,7 @@ pub(super) fn collect_candidate_roots(
         let Some(safe_root) = open_anchor_or_warn(dir, "plugin root", warnings) else {
             continue;
         };
+        let confined = ConfinedDir::from_safe_dir(safe_root);
         let key = canonical_dedupe_key(dir);
         if !root_state.seen_paths.insert(key) {
             continue;
@@ -93,12 +95,13 @@ pub(super) fn collect_candidate_roots(
             .and_then(|name| name.to_str())
             .filter(|name| is_valid_plugin_namespace(name))
             .map_or_else(|| "plugin".to_owned(), ToOwned::to_owned);
-        let plugin_name =
-            probe_manifest_name(&safe_root, opts.limits.max_file_bytes).unwrap_or(fallback_name);
+        let plugin_name = probe_manifest_name(confined.as_ref(), opts.limits.max_file_bytes)
+            .unwrap_or(fallback_name);
         let synthetic_id = format!("{plugin_name}@__local__");
         root_state.seen_plugin_ids.insert(synthetic_id.clone());
         root_state.ordered.push(CandidatePluginRoot {
             path: dir.clone(),
+            confined,
             plugin_id: Some(synthetic_id),
             plugin_name,
             version: None,
@@ -164,21 +167,22 @@ pub(super) fn collect_candidate_roots(
             break;
         }
         if let Some(safe_ancestor) = open_anchor_or_warn(&ancestor.dir, "project", warnings) {
+            let shared_anchor = Arc::new(safe_ancestor);
             let ext_spec = SettingsExtSpec {
-                safe_anchor: &safe_ancestor,
+                safe_anchor: &shared_anchor,
                 anchor_dir: &ancestor.dir,
                 rel_path: ".oms/settings.json",
                 level: DiscoveryLevel::Project,
                 max_file_bytes: opts.limits.max_file_bytes,
             };
-            let paths = read_settings_extension_paths(ctx, &ext_spec, warnings);
-            for ext_path in paths {
-                push_extension_root(
-                    &ext_path,
+            let roots = read_settings_extension_paths(ctx, &ext_spec, warnings);
+            for (ext_path, confined) in roots {
+                push_confined_extension_root(
+                    ext_path,
+                    confined,
                     DiscoveryLevel::Project,
                     "settings-extensions",
                     &mut root_state,
-                    warnings,
                 );
             }
         }
@@ -186,21 +190,22 @@ pub(super) fn collect_candidate_roots(
     if opts.include_user_scopes {
         if let Some(ref agent_dir) = ctx.agent_dir {
             if let Some(safe_agent) = open_anchor_or_warn(agent_dir, "agent", warnings) {
+                let shared_agent = Arc::new(safe_agent);
                 let ext_spec = SettingsExtSpec {
-                    safe_anchor: &safe_agent,
+                    safe_anchor: &shared_agent,
                     anchor_dir: agent_dir,
                     rel_path: "settings.json",
                     level: DiscoveryLevel::User,
                     max_file_bytes: opts.limits.max_file_bytes,
                 };
-                let paths = read_settings_extension_paths(ctx, &ext_spec, warnings);
-                for ext_path in paths {
-                    push_extension_root(
-                        &ext_path,
+                let roots = read_settings_extension_paths(ctx, &ext_spec, warnings);
+                for (ext_path, confined) in roots {
+                    push_confined_extension_root(
+                        ext_path,
+                        confined,
                         DiscoveryLevel::User,
                         "settings-extensions",
                         &mut root_state,
-                        warnings,
                     );
                 }
             }
@@ -222,10 +227,29 @@ fn push_extension_root(
     }
     // Verify `SafeDir::open` BEFORE inserting into `seen_paths` so symlinked or bogus entries
     // never poison deduplication for legitimate roots (`CS-48`).
-    if open_anchor_or_warn(dir, "extension root", warnings).is_none() {
+    let Some(safe_root) = open_anchor_or_warn(dir, "extension root", warnings) else {
+        return;
+    };
+    push_confined_extension_root(
+        dir.to_path_buf(),
+        ConfinedDir::from_safe_dir(safe_root),
+        level,
+        origin,
+        state,
+    );
+}
+
+fn push_confined_extension_root(
+    dir: PathBuf,
+    confined: ConfinedDir,
+    level: DiscoveryLevel,
+    origin: &str,
+    state: &mut RootCollectionState,
+) {
+    if state.ordered.len() >= MAX_PLUGIN_ROOTS {
         return;
     }
-    let key = canonical_dedupe_key(dir);
+    let key = canonical_dedupe_key(&dir);
     if !state.seen_paths.insert(key) {
         return;
     }
@@ -234,7 +258,8 @@ fn push_extension_root(
         |val| val.to_string_lossy().into_owned(),
     );
     state.ordered.push(CandidatePluginRoot {
-        path: dir.to_path_buf(),
+        path: dir,
+        confined,
         plugin_id: None,
         plugin_name: name,
         version: None,
@@ -365,14 +390,14 @@ fn load_registry_file(
                 continue;
             }
 
-            let resolved_path = if spec.forced_level == DiscoveryLevel::Project {
+            let (resolved_path, confined) = if spec.forced_level == DiscoveryLevel::Project {
                 match resolve_project_registry_install_path(
                     ctx,
                     spec.anchor_dir,
                     spec.include_user_scopes,
                     &install_path,
                 ) {
-                    Ok(confined) => confined,
+                    Ok(resolved) => resolved,
                     Err(reason) => {
                         warnings.push(format!(
                             "refusing project plugin `{plugin_id}` installPath `{install_path_str}`: {reason}"
@@ -382,7 +407,7 @@ fn load_registry_file(
                 }
             } else {
                 match SafeDir::open(&install_path) {
-                    Ok(_safe_dir) => install_path,
+                    Ok(safe_dir) => (install_path, ConfinedDir::from_safe_dir(safe_dir)),
                     Err(error) => {
                         warnings.push(format!(
                             "blocked plugin `{plugin_id}` installPath `{install_path_str}`: {error}"
@@ -392,7 +417,7 @@ fn load_registry_file(
                 }
             };
 
-            // Verify `SafeDir::open` succeeded (above) BEFORE recording `seen_paths` /
+            // Verify confinement succeeded (above) BEFORE recording `seen_paths` /
             // `seen_plugin_ids` so symlinked or missing entries cannot poison deduplication.
             claimed_plugin = true;
             let dedupe_key = canonical_dedupe_key(&resolved_path);
@@ -405,6 +430,7 @@ fn load_registry_file(
                 .map(ToOwned::to_owned);
             state.ordered.push(CandidatePluginRoot {
                 path: resolved_path,
+                confined,
                 plugin_id: Some(plugin_id.clone()),
                 plugin_name: plugin_name.to_owned(),
                 version,
@@ -427,11 +453,13 @@ fn read_settings_extension_paths(
     ctx: &DiscoveryContext,
     spec: &SettingsExtSpec<'_>,
     warnings: &mut Vec<String>,
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, ConfinedDir)> {
     let settings_display = join_fs_rel(spec.anchor_dir, spec.rel_path);
-    let SafeTextRead::Loaded { content, truncated } =
-        read_confined_utf8(spec.safe_anchor, spec.rel_path, spec.max_file_bytes)
-    else {
+    let SafeTextRead::Loaded { content, truncated } = read_confined_utf8(
+        spec.safe_anchor.as_ref(),
+        spec.rel_path,
+        spec.max_file_bytes,
+    ) else {
         return Vec::new();
     };
     if truncated {
@@ -503,7 +531,7 @@ fn read_settings_extension_paths(
                 }
             } else {
                 match SafeDir::open(&candidate) {
-                    Ok(_safe_dir) => out.push(candidate),
+                    Ok(safe_dir) => out.push((candidate, ConfinedDir::from_safe_dir(safe_dir))),
                     Err(error) => warnings.push(format!(
                         "blocked extension path `{raw_str}` in `{}`: {error}",
                         settings_display.display()
@@ -524,7 +552,13 @@ fn read_settings_extension_paths(
             Ok(parts) => {
                 let normalized_rel = parts.join("/");
                 match spec.safe_anchor.list_dir_page_bounded(&normalized_rel, 1) {
-                    Ok(_) => out.push(join_fs_rel(spec.anchor_dir, &normalized_rel)),
+                    Ok(_) => out.push((
+                        join_fs_rel(spec.anchor_dir, &normalized_rel),
+                        ConfinedDir::from_shared_anchor_subdir(
+                            Arc::clone(spec.safe_anchor),
+                            normalized_rel,
+                        ),
+                    )),
                     Err(error) => warnings.push(format!(
                         "blocked extension path `{raw_str}` in `{}`: {error}",
                         settings_display.display()
@@ -550,7 +584,7 @@ fn resolve_project_registry_install_path(
     anchor_dir: &Path,
     include_user_scopes: bool,
     install_path: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, ConfinedDir), String> {
     let workspace_root = ctx.repo_root.as_deref().unwrap_or(anchor_dir);
     match verify_confined_dir_no_symlinks(workspace_root, install_path, true) {
         Ok(confined) => return Ok(confined),
@@ -574,7 +608,7 @@ fn resolve_project_registry_install_path(
 fn verify_trusted_plugin_cache_dir(
     home_dir: &Path,
     candidate: &Path,
-) -> Result<PathBuf, ConfinementError> {
+) -> Result<(PathBuf, ConfinedDir), ConfinementError> {
     let cache_dir = home_dir.join(".oms").join("plugins").join("cache");
     let relative = relative_beneath_confined_root(&cache_dir, candidate)?;
     if relative.as_os_str().is_empty() {
@@ -592,20 +626,27 @@ fn verify_trusted_plugin_cache_dir(
     safe_home
         .list_dir_page_bounded(&rel_from_home, 1)
         .map_err(|error| ConfinementError::Blocked(error.to_string()))?;
-    Ok(join_fs_rel(home_dir, &rel_from_home))
+    let resolved_path = join_fs_rel(home_dir, &rel_from_home);
+    Ok((
+        resolved_path,
+        ConfinedDir::from_anchor_subdir(safe_home, rel_from_home),
+    ))
 }
 
 fn verify_confined_dir_no_symlinks(
     root_dir: &Path,
     candidate: &Path,
     allow_root_itself: bool,
-) -> Result<PathBuf, ConfinementError> {
+) -> Result<(PathBuf, ConfinedDir), ConfinementError> {
     let relative = relative_beneath_confined_root(root_dir, candidate)?;
     let safe_root =
         SafeDir::open(root_dir).map_err(|error| ConfinementError::Blocked(error.to_string()))?;
     if relative.as_os_str().is_empty() {
         if allow_root_itself {
-            return Ok(root_dir.to_path_buf());
+            return Ok((
+                root_dir.to_path_buf(),
+                ConfinedDir::from_safe_dir(safe_root),
+            ));
         }
         return Err(ConfinementError::Blocked(
             "path must refer to a subdirectory beneath the confined root".to_owned(),
@@ -619,7 +660,11 @@ fn verify_confined_dir_no_symlinks(
     safe_root
         .list_dir_page_bounded(&normalized_rel, 1)
         .map_err(|error| ConfinementError::Blocked(error.to_string()))?;
-    Ok(join_fs_rel(root_dir, &normalized_rel))
+    let resolved_path = join_fs_rel(root_dir, &normalized_rel);
+    Ok((
+        resolved_path,
+        ConfinedDir::from_anchor_subdir(safe_root, normalized_rel),
+    ))
 }
 
 /// Compute the suffix of `candidate` beneath `root_dir`, rejecting `..` and NUL bytes first.
@@ -692,7 +737,10 @@ fn is_valid_plugin_namespace(name: &str) -> bool {
     is_valid_command_or_agent_name(name) && !name.contains(':')
 }
 
-fn resolve_confined_rel_dir_in_root(root_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+fn resolve_confined_rel_dir_in_root(
+    root_dir: &Path,
+    rel: &str,
+) -> Result<(PathBuf, ConfinedDir), String> {
     let cleaned = strip_leading_dot_slash(rel);
     let rel_candidate = if cleaned.starts_with('/') {
         cleaned
@@ -703,7 +751,13 @@ fn resolve_confined_rel_dir_in_root(root_dir: &Path, rel: &str) -> Result<PathBu
     let normalized_rel = parts.join("/");
     let safe_root = SafeDir::open(root_dir).map_err(|error| error.to_string())?;
     match safe_root.list_dir_page_bounded(&normalized_rel, 1) {
-        Ok(_) => Ok(join_fs_rel(root_dir, &normalized_rel)),
+        Ok(_) => {
+            let resolved_path = join_fs_rel(root_dir, &normalized_rel);
+            Ok((
+                resolved_path,
+                ConfinedDir::from_anchor_subdir(safe_root, normalized_rel),
+            ))
+        }
         Err(FsSafeError::NotFound { .. }) => Err("directory does not exist".to_owned()),
         Err(error) => Err(error.to_string()),
     }
@@ -717,14 +771,14 @@ fn strip_leading_dot_slash(raw: &str) -> &str {
     current
 }
 
-fn probe_manifest_name(safe_root: &SafeDir, max_file_bytes: usize) -> Option<String> {
+fn probe_manifest_name(safe_root: ConfinedDirRef<'_>, max_file_bytes: usize) -> Option<String> {
     for rel in [
         ".oms-plugin/plugin.json",
         ".claude-plugin/plugin.json",
         "plugin.json",
     ] {
         if let SafeTextRead::Loaded { content, truncated } =
-            read_confined_utf8(safe_root, rel, max_file_bytes)
+            safe_root.read_utf8(rel, max_file_bytes)
         {
             if truncated {
                 continue;

@@ -12,7 +12,7 @@ use std::{
 };
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{EntryKind, SafeDir};
+use oms_platform_fs_safe::EntryKind;
 
 use self::mcp::load_agent_plugin_mcp;
 use crate::{
@@ -24,10 +24,7 @@ use crate::{
             PluginManifestFormat,
         },
     },
-    fs_utils::{
-        DiscoveryLevel, SafeTextRead, join_fs_rel, join_rel_path, list_confined_subdir,
-        read_confined_utf8,
-    },
+    fs_utils::{ConfinedDirRef, DiscoveryLevel, SafeTextRead, join_fs_rel, join_rel_path},
 };
 
 /// Canonical `plugin.json` `$schema` identifier for Agent Plugins 1.0.0.
@@ -90,7 +87,7 @@ pub(super) enum AgentPluginRootStatus {
 
 /// Context for loading portable components of a validated Agent Plugins 1.0.0 package.
 pub(super) struct AgentPluginLoadContext<'scope> {
-    pub(super) safe_root: &'scope SafeDir,
+    pub(super) safe_root: ConfinedDirRef<'scope>,
     pub(super) root_dir: &'scope Path,
     pub(super) plugin_data_dir: &'scope Path,
     pub(super) level: DiscoveryLevel,
@@ -102,10 +99,10 @@ pub(super) struct AgentPluginLoadContext<'scope> {
 
 /// Inspect `plugin.json` strictly through `safe_root` without following symlinks.
 pub(super) fn classify_agent_plugin_root(
-    safe_root: &SafeDir,
+    safe_root: ConfinedDirRef<'_>,
     max_file_bytes: usize,
 ) -> AgentPluginRootStatus {
-    let raw = match read_confined_utf8(safe_root, "plugin.json", max_file_bytes) {
+    let raw = match safe_root.read_utf8("plugin.json", max_file_bytes) {
         SafeTextRead::Missing => return AgentPluginRootStatus::None,
         SafeTextRead::Blocked { reason } => {
             return AgentPluginRootStatus::Invalid {
@@ -302,11 +299,10 @@ fn scan_agent_plugin_skills(
         return;
     }
     let plugin_name = &load_ctx.manifest.name;
-    let entries = match list_confined_subdir(
-        load_ctx.safe_root,
-        "skills",
-        load_ctx.limits.max_entries_per_dir,
-    ) {
+    let entries = match load_ctx
+        .safe_root
+        .list_subdir("skills", load_ctx.limits.max_entries_per_dir)
+    {
         Ok(Some((list, truncated))) => {
             if truncated {
                 warnings.push(format!(
@@ -348,11 +344,10 @@ fn scan_agent_plugin_skills(
 
         let rel_skill_md = join_rel_path(&join_rel_path("skills", &entry.name), "SKILL.md");
         let full_skill_md = join_fs_rel(load_ctx.root_dir, &rel_skill_md);
-        let raw = match read_confined_utf8(
-            load_ctx.safe_root,
-            &rel_skill_md,
-            load_ctx.limits.max_file_bytes,
-        ) {
+        let raw = match load_ctx
+            .safe_root
+            .read_utf8(&rel_skill_md, load_ctx.limits.max_file_bytes)
+        {
             SafeTextRead::Missing => continue,
             SafeTextRead::Blocked { reason } => {
                 warnings.push(format!(

@@ -10,7 +10,7 @@ use oms_context_discovery::{
     DiscoveryContextOptions, DiscoveryEcosystem, DiscoveryLevel, EcosystemDiscoveryConfig,
     McpTransportKind, PrecedenceOrder, REDACTED_SECRET_SENTINEL, discover_claude_ecosystem,
     discover_codex_ecosystem, discover_ecosystem, discover_opencode_ecosystem,
-    is_same_mcp_connection, redact_url_for_display, tag_untrusted_content,
+    is_same_mcp_connection, redact_json_value, redact_url_for_display, tag_untrusted_content,
 };
 use tempfile::TempDir;
 
@@ -1340,4 +1340,129 @@ fn redacts_multi_urls_without_paths_in_key_value_and_bracketed_forms() {
         redact_url_for_display("https://clean.example.com,://u:malformed-sec@b.com/y"),
         REDACTED_SECRET_SENTINEL
     );
+}
+
+#[test]
+fn redaction_catches_prefixed_and_schemeless_urls_in_args_and_strings() {
+    let raw = serde_json::json!({
+        "args": [
+            "-xhttp://u:proxy-sec@proxy:8080",
+            "-dpostgres://u:db-sec@db/prod",
+            "1.https://u:num-sec@api.test/?k=qsec",
+            "--url=https://clean.example.com/a,://u:comma-sec@b.com/y",
+            "https://clean.example.com ://u:space-sec@b.com/y?tok=q2",
+            "://u:bare-sec@b.com/y",
+            "-xhttp://proxy.local:8080",
+            "1.https://clean.example.com/path"
+        ],
+        "note": "use :// as separator then https://clean.example.com/a,://u:note-sec@b.com/y"
+    });
+    let redacted = redact_json_value(&raw);
+    let rendered = redacted.to_string();
+    for leaked in [
+        "proxy-sec",
+        "db-sec",
+        "num-sec",
+        "qsec",
+        "comma-sec",
+        "space-sec",
+        "q2",
+        "bare-sec",
+        "note-sec",
+    ] {
+        assert!(
+            !rendered.contains(leaked),
+            "redacted JSON leaked secret `{leaked}`: {rendered}"
+        );
+    }
+
+    assert_eq!(
+        redacted["args"][0].as_str(),
+        Some("-xhttp://[REDACTED]@proxy:8080")
+    );
+    assert_eq!(
+        redacted["args"][1].as_str(),
+        Some("-dpostgres://[REDACTED]@db/prod")
+    );
+    assert_eq!(
+        redacted["args"][2].as_str(),
+        Some("1.https://[REDACTED]@api.test/?[REDACTED]")
+    );
+    assert_eq!(
+        redacted["args"][3].as_str(),
+        Some("--url=https://clean.example.com/a,://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        redacted["args"][4].as_str(),
+        Some("https://clean.example.com ://[REDACTED]@b.com/y?[REDACTED]")
+    );
+    assert_eq!(redacted["args"][5].as_str(), Some("://[REDACTED]@b.com/y"));
+    assert_eq!(
+        redacted["args"][6].as_str(),
+        Some("-xhttp://proxy.local:8080")
+    );
+    assert_eq!(
+        redacted["args"][7].as_str(),
+        Some("1.https://clean.example.com/path")
+    );
+    assert_eq!(
+        redacted["note"].as_str(),
+        Some("use :// as separator then https://clean.example.com/a,://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        redact_url_for_display("https://clean.example.com/a,://u:comma-sec@b.com/y"),
+        "https://clean.example.com/a,://[REDACTED]@b.com/y"
+    );
+}
+
+#[test]
+fn codex_malformed_toml_warning_omits_raw_source_secrets() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    fs::create_dir_all(repo.join(".codex")).expect("create .codex");
+    fs::create_dir_all(&home).expect("create home");
+
+    let api_secret = "sk-live-codex-toml-secret-99999999";
+    let url_secret = "codex-url-pass-88888888";
+    write_file(
+        &repo.join(".codex/config.toml"),
+        &format!(
+            "api_key = \"{api_secret}\"\nendpoint = \"https://user:{url_secret}@internal.test/mcp\" = broken\n"
+        ),
+    );
+
+    let ctx = DiscoveryContext::with_options(
+        &repo,
+        DiscoveryContextOptions {
+            home_dir: Some(home.clone()),
+            agent_dir: Some(home.join(".oms/agent")),
+            include_temp_ceilings: Some(false),
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("context");
+
+    let report = discover_ecosystem(
+        &ctx,
+        &EcosystemDiscoveryConfig {
+            include_user_scopes: false,
+            ..EcosystemDiscoveryConfig::default()
+        },
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("invalid TOML in codex config")),
+        "expected malformed TOML warning, got: {:?}",
+        report.warnings
+    );
+    for warning in &report.warnings {
+        assert!(
+            !warning.contains(api_secret) && !warning.contains(url_secret),
+            "codex TOML parse warning leaked raw config secret: {warning}"
+        );
+    }
 }

@@ -420,15 +420,13 @@ fn redact_urls_in_text(text: &str) -> String {
             }
         }
 
-        let after_sep = sep_pos.saturating_add(3);
-        let has_valid_scheme =
-            scheme_start < sep_pos && bytes.get(scheme_start).is_some_and(u8::is_ascii_alphabetic);
-        if !has_valid_scheme {
-            out.push_str(text.get(cursor..after_sep).unwrap_or(""));
-            cursor = after_sep;
-            continue;
+        while scheme_start < sep_pos
+            && !bytes.get(scheme_start).is_some_and(u8::is_ascii_alphabetic)
+        {
+            scheme_start = scheme_start.saturating_add(1);
         }
 
+        let after_sep = sep_pos.saturating_add(3);
         let tail = text.get(after_sep..).unwrap_or("");
         let url_tail_len = find_url_tail_end(tail);
         let url_end = after_sep.saturating_add(url_tail_len);

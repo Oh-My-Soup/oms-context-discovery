@@ -21,7 +21,7 @@ use std::{
 };
 
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig};
+use oms_platform_fs_safe::{EntryKind, WalkConfig};
 use serde::{Deserialize, Serialize};
 
 pub use self::{
@@ -51,9 +51,8 @@ use crate::{
     },
     frontmatter::{FrontmatterValue, parse_frontmatter},
     fs_utils::{
-        DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel,
-        SafeTextRead, canonical_dedupe_key, join_fs_rel, join_rel_path, read_confined_utf8,
-        walk_confined_subdir,
+        ConfinedDirRef, DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext,
+        DiscoveryLevel, SafeTextRead, canonical_dedupe_key, join_fs_rel, join_rel_path,
     },
 };
 
@@ -465,8 +464,8 @@ pub(crate) fn discover_prompt_templates_with_extra_items(
 
 /// Shared crate-internal scanner used by Codex, `OpenCode`, and plugin providers to load prompt
 /// templates from a single confined `rel_dir` beneath `safe_anchor`.
-pub(crate) fn scan_prompt_templates_dir(
-    safe_anchor: &SafeDir,
+pub(crate) fn scan_prompt_templates_dir<'a>(
+    safe_anchor: impl Into<ConfinedDirRef<'a>>,
     spec: &SourceSpec<'_>,
     rel_dir: &str,
     out: &mut Vec<PromptTemplate>,
@@ -475,7 +474,7 @@ pub(crate) fn scan_prompt_templates_dir(
     let mut seen_canonical = BTreeSet::new();
     let mut candidates = Vec::new();
     scan_prompt_candidates_in_safe_dir(
-        safe_anchor,
+        safe_anchor.into(),
         spec,
         rel_dir,
         &mut seen_canonical,
@@ -519,7 +518,7 @@ fn scan_prompt_anchor(
         limits: anchor.limits,
     };
     scan_prompt_candidates_in_safe_dir(
-        &safe_anchor,
+        ConfinedDirRef::from(&safe_anchor),
         &spec,
         anchor.rel_dir,
         seen_canonical,
@@ -529,7 +528,7 @@ fn scan_prompt_anchor(
 }
 
 fn scan_prompt_candidates_in_safe_dir(
-    safe_anchor: &SafeDir,
+    safe_anchor: ConfinedDirRef<'_>,
     spec: &SourceSpec<'_>,
     rel_dir: &str,
     seen_canonical: &mut BTreeSet<PathBuf>,
@@ -545,7 +544,7 @@ fn scan_prompt_candidates_in_safe_dir(
         exclude_patterns: Vec::new(),
         respect_gitignore_names: false,
     };
-    let report = match walk_confined_subdir(safe_anchor, spec.anchor_dir, rel_dir, &walk_cfg) {
+    let report = match safe_anchor.walk_subdir(rel_dir, &walk_cfg) {
         Ok(Some(walk_report)) => walk_report,
         Ok(None) => return,
         Err(reason) => {
@@ -595,7 +594,7 @@ fn scan_prompt_candidates_in_safe_dir(
             continue;
         }
 
-        match read_confined_utf8(safe_anchor, &full_rel, spec.limits.max_file_bytes) {
+        match safe_anchor.read_utf8(&full_rel, spec.limits.max_file_bytes) {
             SafeTextRead::Missing => {}
             SafeTextRead::Blocked { reason } => {
                 warnings.push(format!(
