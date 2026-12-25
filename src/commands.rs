@@ -182,7 +182,7 @@ pub fn discover_slash_commands(
     config: &SlashCommandDiscoveryConfig,
 ) -> SlashCommandDiscoveryResult {
     let ancestors = ctx.project_ancestors();
-    let restricted = RestrictedPathMatcher::new(ctx.workspace_root(), &config.restricted_paths);
+    let restricted = RestrictedPathMatcher::for_context(ctx, &config.restricted_paths);
     let mut commands = Vec::new();
     let mut seen_names = BTreeSet::new();
     let mut warnings = Vec::new();

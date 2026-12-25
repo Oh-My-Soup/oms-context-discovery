@@ -10,7 +10,8 @@ use oms_context_discovery::{
     ModelPromptOverride, OverrideContent, PersonalityPreset, RuleDiscoveryConfig,
     SkillDiscoveryConfig, SystemPromptBuilder, SystemPromptOverrideSource, SystemPromptPlacement,
     WorkspaceTreeConfig, build_workspace_tree, compose_append_prompt, discover_rules,
-    discover_skills, discover_title_system_prompt, format_bytes, format_millicores,
+    discover_skills, discover_title_system_prompt,
+    discover_title_system_prompt_with_restricted_paths, format_bytes, format_millicores,
     format_unix_secs_utc, parse_linux_meminfo_total_bytes, read_cgroup_limits_from_root,
 };
 use oms_contracts::{MessageRole, ModelRole, TurnId};
@@ -1044,4 +1045,86 @@ fn additional_roots_inside_the_workspace_obey_its_restricted_paths() {
     assert!(dynamic.contains("NESTED_GUIDANCE"), "{dynamic}");
     assert!(!dynamic.contains("RESTRICTED"), "{dynamic}");
     assert!(!dynamic.contains("repo/secrets"), "{dynamic}");
+}
+
+#[test]
+fn an_additional_root_keeps_spaces_in_restricted_names() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    let nested = repo.join(" nested");
+    for root in [&repo, &nested] {
+        fs::create_dir_all(root.join(".git")).expect("create .git");
+    }
+    write_file(&nested.join("private/key.md"), "RESTRICTED_IMPORT");
+    write_file(&nested.join("AGENTS.md"), "GUIDANCE\n@private/key.md\n");
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let built = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_restricted_paths(vec![" nested/private".to_owned()])
+        .with_additional_workspace_roots(vec![nested])
+        .build()
+        .expect("build");
+    let dynamic = built.dynamic_project_context.expect("dynamic");
+    assert!(dynamic.contains("GUIDANCE"), "{dynamic}");
+    assert!(!dynamic.contains("RESTRICTED"), "{dynamic}");
+}
+
+#[test]
+fn a_tilde_stands_for_the_home_folder_of_the_session() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let options = isolated_options(&sandbox);
+    let home = options.home_dir.clone().expect("home");
+    write_file(&home.join(".oms/agent/PERSONALITY.md"), "HOME_SECRET");
+    write_file(&home.join(".agents/SYSTEM_TEMPLATE.md"), "HOME_SECRET");
+    write_file(&home.join(".oms/agent/APPEND_SYSTEM.md"), "HOME_SECRET");
+
+    let ctx = DiscoveryContext::with_options(&repo, options).expect("ctx");
+    let built = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_restricted_paths(vec!["~/.oms/agent".to_owned(), "~/.agents".to_owned()])
+        .build()
+        .expect("build");
+    let prompt = built.blocks.join("\n");
+    assert!(!prompt.contains("HOME_SECRET"), "{prompt}");
+}
+
+#[test]
+fn title_prompt_files_obey_restricted_paths() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    write_file(&repo.join(".oms/TITLE_SYSTEM.md"), "SECRET_TITLE");
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let mut warnings = Vec::new();
+    let title = discover_title_system_prompt_with_restricted_paths(
+        &ctx,
+        0,
+        &[".oms".to_owned()],
+        &mut warnings,
+    );
+    assert_eq!(title.content, DEFAULT_TITLE_SYSTEM_PROMPT);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[test]
+fn without_rules_the_workspace_tree_is_complete() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    write_file(&repo.join("visible.rs"), "x");
+    let mut ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    // The field is public, so it can hold a folder that is not above the working directory.
+    ctx.repo_root = Some(sandbox.path().join("elsewhere"));
+
+    let built = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_no_context_files(true)
+        .with_include_workspace_tree(true)
+        .build()
+        .expect("build");
+    let dynamic = built.dynamic_project_context.expect("dynamic");
+    assert!(dynamic.contains("visible.rs"), "{dynamic}");
 }

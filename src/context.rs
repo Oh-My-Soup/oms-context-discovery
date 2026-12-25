@@ -19,7 +19,7 @@ use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig, walk_confined};
 use serde::{Deserialize, Serialize};
 
-use self::at_import::format_at_import_warning;
+use self::at_import::{expand_unrestricted_at_imports, format_at_import_warning};
 pub use self::{
     at_import::{
         AtImportConfig, AtImportResult, AtImportWarning, DEFAULT_MAX_AT_IMPORT_DEPTH,
@@ -185,7 +185,7 @@ pub fn discover_project_context(
 
     let ancestors = ctx.project_ancestors();
     let workspace_root = ctx.workspace_root().to_path_buf();
-    let restricted = RestrictedPathMatcher::new(&workspace_root, &config.restricted_paths);
+    let restricted = RestrictedPathMatcher::for_context(ctx, &config.restricted_paths);
 
     let mut raw_files = Vec::new();
     let mut seen_canonical = BTreeSet::new();
@@ -345,12 +345,12 @@ fn load_candidate_file(
             }
 
             let expanded_content = if params.config.expand_at_imports {
-                let expanded = expand_at_imports_with_restricted_paths(
+                let expanded = expand_unrestricted_at_imports(
                     &content,
                     &full_path,
                     params.workspace_root,
                     params.config.at_import_config,
-                    &params.config.restricted_paths,
+                    params.restricted,
                 )?;
                 let label = format!("in `{}`", full_path.display());
                 for warning in &expanded.warnings {

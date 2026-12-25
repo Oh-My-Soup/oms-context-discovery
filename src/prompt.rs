@@ -38,7 +38,7 @@ pub use self::{
         compose_append_prompt, discover_append_system_prompt,
         discover_append_system_prompt_with_restricted_paths, discover_system_prompt_override,
         discover_system_prompt_override_with_restricted_paths, discover_title_system_prompt,
-        match_model_override,
+        discover_title_system_prompt_with_restricted_paths, match_model_override,
     },
     personalities::{
         DEFAULT_PERSONALITY_SPEC, FRIENDLY_PERSONALITY_SPEC, PRAGMATIC_PERSONALITY_SPEC,
@@ -62,6 +62,7 @@ use crate::{
     context::{
         ContextDiscoveryConfig, ContextFile, MAX_NESTED_AGENTS_MD, RestrictedPathMatcher,
         dedupe_contained_context_files, discover_project_context,
+        restricted_paths::entry_spellings,
     },
     error::ContextDiscoveryError,
     frontmatter::prompt_source_contains_content,
@@ -393,10 +394,8 @@ impl SystemPromptBuilder {
         }
 
         let mut warnings = Vec::new();
-        let restricted = RestrictedPathMatcher::new(
-            self.ctx.workspace_root(),
-            &self.context_config.restricted_paths,
-        );
+        let restricted =
+            RestrictedPathMatcher::for_context(&self.ctx, &self.context_config.restricted_paths);
         retain_unrestricted(&mut self.skills, &restricted, &mut warnings, |skill| {
             Some(&skill.file_path)
         });
@@ -599,10 +598,8 @@ fn unrestricted_personality_dir<'ctx>(
 fn restricted_paths_for_other_root(primary_root: &Path, entries: &[String]) -> Vec<String> {
     let in_primary_root = entries
         .iter()
-        .map(|entry| entry.trim())
-        .filter(|entry| {
-            !entry.is_empty() && !entry.starts_with('~') && !Path::new(entry).is_absolute()
-        })
+        .flat_map(|entry| entry_spellings(entry))
+        .filter(|entry| !entry.starts_with('~') && !Path::new(entry).is_absolute())
         .map(|entry| primary_root.join(entry).to_string_lossy().into_owned());
     entries.iter().cloned().chain(in_primary_root).collect()
 }
