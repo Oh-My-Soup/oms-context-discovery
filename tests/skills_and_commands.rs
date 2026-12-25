@@ -4,13 +4,13 @@
 use std::{collections::BTreeSet, fs};
 
 #[cfg(unix)]
-use oms_context_discovery::{ContextDiscoveryError, Skill};
+use oms_context_discovery::Skill;
 use oms_context_discovery::{
-    DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryContextOptions, SkillDiscoveryConfig,
-    SkillProvider, SlashCommandDiscoveryConfig, SlashCommandProvider, discover_skills,
-    discover_slash_commands, expand_skill_invocation, expand_slash_command,
-    filter_skills_by_allowlist, format_skills_prompt_section, parse_command_args,
-    parse_skill_invocation, render_slash_command, resolve_skill_uri,
+    ContextDiscoveryError, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryContextOptions,
+    RestrictedPathMatcher, SkillDiscoveryConfig, SkillProvider, SlashCommandDiscoveryConfig,
+    SlashCommandProvider, discover_skills, discover_slash_commands, expand_skill_invocation,
+    expand_slash_command, filter_skills_by_allowlist, format_skills_prompt_section,
+    parse_command_args, parse_skill_invocation, render_slash_command, resolve_skill_uri,
 };
 use tempfile::TempDir;
 
@@ -30,6 +30,93 @@ fn isolated_options(sandbox: &TempDir) -> DiscoveryContextOptions {
         extra_ceilings: vec![sandbox.path().to_path_buf()],
         ..DiscoveryContextOptions::default()
     }
+}
+
+fn unrestricted() -> RestrictedPathMatcher {
+    RestrictedPathMatcher::new(&std::env::temp_dir(), &[])
+}
+
+#[test]
+fn restricted_skills_and_commands_are_not_offered_and_cannot_be_read() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    for name in ["helper", "secret"] {
+        write_file(
+            &repo.join(format!(".oms/skills/{name}/SKILL.md")),
+            &format!("---\ndescription: The {name} skill\n---\nBody."),
+        );
+    }
+    write_file(&repo.join(".oms/skills/helper/keys/one.txt"), "KEY");
+    write_file(&repo.join(".oms/skills/helper/notes.txt"), "NOTES");
+    write_file(&repo.join(".oms/commands/deploy.md"), "Deploy.");
+    write_file(&repo.join(".oms/commands/hidden.md"), "Hidden.");
+    write_file(&repo.join(".claude/commands/ops/rotate.md"), "Rotate.");
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let restricted_paths = [
+        ".oms/skills/secret",
+        ".oms/skills/helper/keys",
+        ".oms/commands/hidden.md",
+        ".claude/commands/ops",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let restricted = RestrictedPathMatcher::new(ctx.workspace_root(), &restricted_paths);
+
+    let skills = discover_skills(
+        &ctx,
+        &SkillDiscoveryConfig {
+            restricted_paths: restricted_paths.clone(),
+            ..SkillDiscoveryConfig::default()
+        },
+    );
+    let names: Vec<&str> = skills
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["helper"]);
+    assert_eq!(skills.warnings.len(), 1, "{:?}", skills.warnings);
+
+    // The resolver decides on its own, also if a caller hands it every skill.
+    let every_skill = discover_skills(&ctx, &SkillDiscoveryConfig::default()).skills;
+    for uri in [
+        "skill://secret",
+        "skill://helper/keys/one.txt",
+        "skill://helper/KEYS/one.txt",
+    ] {
+        let result = resolve_skill_uri(uri, &every_skill, &restricted, DEFAULT_MAX_FILE_BYTES);
+        assert!(
+            matches!(
+                result,
+                Err(ContextDiscoveryError::PathConfinementViolation { .. })
+            ),
+            "{uri}: {result:?}"
+        );
+    }
+    let notes = resolve_skill_uri(
+        "skill://helper/notes.txt",
+        &every_skill,
+        &restricted,
+        DEFAULT_MAX_FILE_BYTES,
+    )
+    .expect("a file that is not restricted");
+    assert_eq!(notes.content, "NOTES");
+
+    let commands = discover_slash_commands(
+        &ctx,
+        &SlashCommandDiscoveryConfig {
+            restricted_paths,
+            ..SlashCommandDiscoveryConfig::default()
+        },
+    )
+    .commands;
+    let names: Vec<&str> = commands
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(names, ["annotate", "ci-green", "deploy", "review"]);
 }
 
 #[test]
@@ -184,8 +271,13 @@ fn skill_uri_resolver_serves_confined_assets_and_blocks_traversal() {
         "every discovered skill must record contain_root"
     );
 
-    let bare = resolve_skill_uri("skill://audit", &discovered.skills, DEFAULT_MAX_FILE_BYTES)
-        .expect("resolve bare skill");
+    let bare = resolve_skill_uri(
+        "skill://audit",
+        &discovered.skills,
+        &unrestricted(),
+        DEFAULT_MAX_FILE_BYTES,
+    )
+    .expect("resolve bare skill");
     assert_eq!(bare.skill_name, "audit");
     assert_eq!(bare.rel_path, "SKILL.md");
     assert!(bare.content.contains("Run audit checklist."));
@@ -193,6 +285,7 @@ fn skill_uri_resolver_serves_confined_assets_and_blocks_traversal() {
     let asset = resolve_skill_uri(
         "skill://audit/templates/report.md",
         &discovered.skills,
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect("resolve skill asset");
@@ -202,6 +295,7 @@ fn skill_uri_resolver_serves_confined_assets_and_blocks_traversal() {
     let namespaced = resolve_skill_uri(
         "skill://claude/audit/notes/guide.txt",
         &discovered.skills,
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect("resolve namespaced skill asset");
@@ -219,7 +313,12 @@ fn skill_uri_resolver_serves_confined_assets_and_blocks_traversal() {
         "file:///etc/passwd",
         "skill://nonexistent",
     ] {
-        let result = resolve_skill_uri(malicious, &discovered.skills, DEFAULT_MAX_FILE_BYTES);
+        let result = resolve_skill_uri(
+            malicious,
+            &discovered.skills,
+            &unrestricted(),
+            DEFAULT_MAX_FILE_BYTES,
+        );
         assert!(result.is_err(), "expected rejection for `{malicious}`");
     }
 }
@@ -249,6 +348,7 @@ fn skill_uri_resolver_rejects_symlinks_escaping_skill_root() {
     let err = resolve_skill_uri(
         "skill://confined/leak.txt",
         &discovered.skills,
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect_err("must reject escaping symlink");
@@ -360,6 +460,7 @@ fn resolve_skill_uri_rejects_post_discovery_symlinked_base_dir_and_intermediate_
     let err_escape = resolve_skill_uri(
         "skill://swapped/secret.txt",
         std::slice::from_ref(&swapped_skill),
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect_err("must reject escaping base_dir symlink");
@@ -376,6 +477,7 @@ fn resolve_skill_uri_rejects_post_discovery_symlinked_base_dir_and_intermediate_
     let err_uncontained = resolve_skill_uri(
         "skill://swapped/secret.txt",
         &[uncontained_skill],
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect_err("must reject symlinked base_dir even when contain_root is None");
@@ -390,6 +492,7 @@ fn resolve_skill_uri_rejects_post_discovery_symlinked_base_dir_and_intermediate_
     let err_intra = resolve_skill_uri(
         "skill://swapped/internal.txt",
         std::slice::from_ref(&swapped_skill),
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect_err("must reject intra-workspace base_dir symlink");
@@ -406,6 +509,7 @@ fn resolve_skill_uri_rejects_post_discovery_symlinked_base_dir_and_intermediate_
     let err_intermediate = resolve_skill_uri(
         "skill://swapped/alt.txt",
         &[swapped_skill],
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect_err("must reject intermediate .oms symlink swap");
@@ -536,6 +640,7 @@ fn skill_slash_invocation_parses_leading_mid_prompt_and_expands_hidden_skills() 
     let leading = expand_skill_invocation(
         "/skill:secret-ops rotate keys",
         &skills,
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect("expand leading")
@@ -603,6 +708,7 @@ fn collision_numeric_suffix_and_bundled_command_templates_expand_cleanly() {
     let third = resolve_skill_uri(
         "skill://native/lint~2",
         &discovered.skills,
+        &unrestricted(),
         DEFAULT_MAX_FILE_BYTES,
     )
     .expect("resolve ~2 suffixed skill");

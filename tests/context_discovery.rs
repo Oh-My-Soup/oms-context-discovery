@@ -4,9 +4,9 @@ use std::fs;
 
 use oms_context_discovery::{
     AtImportConfig, AtImportWarning, ContextDiscoveryConfig, ContextDiscoveryError,
-    ContextSourceKind, DiscoveryContext, DiscoveryContextOptions, MAX_NESTED_AGENTS_MD,
-    RestrictedPathMatcher, discover_project_context, expand_at_imports,
-    expand_at_imports_with_restricted_paths,
+    ContextSourceKind, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryContextOptions,
+    MAX_NESTED_AGENTS_MD, RestrictedPathMatcher, SkillDiscoveryConfig, discover_project_context,
+    discover_skills, expand_at_imports, expand_at_imports_with_restricted_paths, resolve_skill_uri,
 };
 use oms_platform_user::canonicalize;
 use tempfile::TempDir;
@@ -848,6 +848,50 @@ fn a_restricted_link_restricts_the_folder_it_points_to() {
     )
     .expect("expand");
     assert_eq!(expanded.content, "@data/real/key.md PUBLIC_DATA");
+}
+
+#[test]
+fn no_link_leads_from_a_skill_to_a_restricted_file() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let skill = repo.join(".oms/skills/helper");
+    write_file(
+        &skill.join("SKILL.md"),
+        "---\ndescription: Helps\n---\nBody.",
+    );
+    write_file(&skill.join("private/key.txt"), "KEY");
+    write_file(&repo.join("secrets/key.txt"), "KEY");
+    // One restricted name is a link into the skill, and one link leads out of the skill.
+    link_folder(&skill.join("private"), &repo, "vault");
+    link_folder(&repo.join("secrets"), &skill, "shared");
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let skills = discover_skills(&ctx, &SkillDiscoveryConfig::default()).skills;
+    let restricted = RestrictedPathMatcher::new(
+        ctx.workspace_root(),
+        &["vault".to_owned(), "secrets".to_owned()],
+    );
+    for uri in [
+        "skill://helper/private/key.txt",
+        "skill://helper/shared/key.txt",
+    ] {
+        let result = resolve_skill_uri(uri, &skills, &restricted, DEFAULT_MAX_FILE_BYTES);
+        assert!(
+            matches!(
+                result,
+                Err(ContextDiscoveryError::PathConfinementViolation { .. })
+            ),
+            "{uri}: {result:?}"
+        );
+    }
+    resolve_skill_uri(
+        "skill://helper",
+        &skills,
+        &restricted,
+        DEFAULT_MAX_FILE_BYTES,
+    )
+    .expect("a skill that is not restricted");
 }
 
 #[test]

@@ -22,6 +22,7 @@ pub use self::{
     builtins::{BUILTIN_RULE_SOURCES, BuiltinRuleSource},
 };
 use crate::{
+    context::RestrictedPathMatcher,
     frontmatter::{FrontmatterValue, ParsedDocument, parse_frontmatter},
     fs_utils::{
         DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel,
@@ -199,6 +200,9 @@ pub struct RuleDiscoveryConfig {
     pub max_file_bytes: usize,
     /// Maximum entries read from any single rules directory (`CS-37`).
     pub max_entries_per_dir: usize,
+    /// Workspace-relative, absolute, or `~`-prefixed paths whose rules must be skipped unread with
+    /// a warning (`R13`, `CS-48`).
+    pub restricted_paths: Vec<String>,
 }
 
 impl Default for RuleDiscoveryConfig {
@@ -207,6 +211,7 @@ impl Default for RuleDiscoveryConfig {
             sources: RuleSource::all(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_entries_per_dir: DEFAULT_MAX_DIR_ENTRIES,
+            restricted_paths: Vec::new(),
         }
     }
 }
@@ -224,6 +229,7 @@ pub struct RuleDiscoveryResult {
 /// and bundled curated default rules.
 pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> RuleDiscoveryResult {
     let ancestors = ctx.project_ancestors();
+    let restricted = RestrictedPathMatcher::new(ctx.workspace_root(), &config.restricted_paths);
     let mut rules = Vec::new();
     let mut seen_names = BTreeSet::new();
     let mut warnings = Vec::new();
@@ -236,6 +242,7 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
                     rel_dir: ".oms/rules",
                     provider: RuleProvider::Native,
                     level: DiscoveryLevel::Project,
+                    restricted: &restricted,
                     config,
                 },
                 &mut seen_names,
@@ -249,6 +256,7 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
                 ".oms/RULES.md",
                 "RULES@project",
                 DiscoveryLevel::Project,
+                &restricted,
                 config.max_file_bytes,
                 &mut warnings,
             ) {
@@ -276,6 +284,7 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
                     rel_dir: "rules",
                     provider: RuleProvider::Native,
                     level: DiscoveryLevel::User,
+                    restricted: &restricted,
                     config,
                 },
                 &mut seen_names,
@@ -287,6 +296,7 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
                 "RULES.md",
                 "RULES",
                 DiscoveryLevel::User,
+                &restricted,
                 config.max_file_bytes,
                 &mut warnings,
             ) {
@@ -313,6 +323,7 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
                         rel_dir,
                         provider: RuleProvider::Agents,
                         level: DiscoveryLevel::Project,
+                        restricted: &restricted,
                         config,
                     },
                     &mut seen_names,
@@ -332,6 +343,7 @@ pub fn discover_rules(ctx: &DiscoveryContext, config: &RuleDiscoveryConfig) -> R
                         rel_dir,
                         provider: RuleProvider::Agents,
                         level: DiscoveryLevel::User,
+                        restricted: &restricted,
                         config,
                     },
                     &mut seen_names,
@@ -493,6 +505,7 @@ struct RuleScanSpec<'scope> {
     rel_dir: &'scope str,
     provider: RuleProvider,
     level: DiscoveryLevel,
+    restricted: &'scope RestrictedPathMatcher,
     config: &'scope RuleDiscoveryConfig,
 }
 
@@ -560,6 +573,10 @@ fn scan_rules_dir(
 
         let entry_rel = join_rel_path(spec.rel_dir, &entry.name);
         let file_path = join_fs_rel(spec.anchor_dir, &entry_rel);
+        if spec.restricted.skips(&file_path, warnings) {
+            continue;
+        }
+
         match read_confined_utf8(&safe_anchor, &entry_rel, spec.config.max_file_bytes) {
             SafeTextRead::Missing => {}
             SafeTextRead::Blocked { reason } => {
@@ -616,10 +633,15 @@ fn load_sticky_rules_file(
     rel_file: &str,
     rule_name: &str,
     level: DiscoveryLevel,
+    restricted: &RestrictedPathMatcher,
     max_file_bytes: usize,
     warnings: &mut Vec<String>,
 ) -> StickyRuleLoad {
     let file_path = join_fs_rel(anchor_dir, rel_file);
+    if restricted.skips(&file_path, warnings) {
+        return StickyRuleLoad::Missing;
+    }
+
     match read_confined_file_in_dir(anchor_dir, rel_file, max_file_bytes) {
         SafeTextRead::Missing => StickyRuleLoad::Missing,
         SafeTextRead::Blocked { reason } => {

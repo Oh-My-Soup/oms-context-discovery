@@ -4,12 +4,13 @@
 use std::fs;
 
 use oms_context_discovery::{
-    BUILTIN_RULE_SOURCES, BucketRulesOptions, DiscoveryContext, DiscoveryContextOptions,
-    RuleDiscoveryConfig, RuleInterruptMode, RuleProvider, RuleRepeatMode, bucket_rules,
-    discover_rules, format_domain_rules_section, format_generic_rules_section, resolve_rule_uri,
+    BUILTIN_RULE_SOURCES, BucketRulesOptions, ContextDiscoveryError, DiscoveryContext,
+    DiscoveryContextOptions, RestrictedPathMatcher, RuleDiscoveryConfig, RuleInterruptMode,
+    RuleProvider, RuleRepeatMode, bucket_rules, discover_rules, format_domain_rules_section,
+    format_generic_rules_section, resolve_rule_uri,
 };
 #[cfg(unix)]
-use oms_context_discovery::{ContextDiscoveryError, DiscoveryLevel, Rule, parse_rule_markdown};
+use oms_context_discovery::{DiscoveryLevel, Rule, parse_rule_markdown};
 use regex::RegexBuilder;
 use tempfile::TempDir;
 
@@ -28,6 +29,58 @@ fn isolated_options(sandbox: &TempDir) -> DiscoveryContextOptions {
         agent_dir: Some(agent_dir),
         extra_ceilings: vec![sandbox.path().to_path_buf()],
         ..DiscoveryContextOptions::default()
+    }
+}
+
+fn unrestricted() -> RestrictedPathMatcher {
+    RestrictedPathMatcher::new(&std::env::temp_dir(), &[])
+}
+
+#[test]
+fn restricted_rules_are_not_loaded_and_cannot_be_read() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    write_file(&repo.join(".oms/rules/secret.md"), "SECRET");
+    write_file(&repo.join(".oms/rules/open.md"), "OPEN");
+    write_file(&repo.join(".oms/RULES.md"), "STICKY");
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let restricted_paths = vec![
+        ".oms/rules/secret.md".to_owned(),
+        ".oms/RULES.md".to_owned(),
+    ];
+    let restricted = RestrictedPathMatcher::new(ctx.workspace_root(), &restricted_paths);
+
+    let discovered = discover_rules(
+        &ctx,
+        &RuleDiscoveryConfig {
+            restricted_paths,
+            ..RuleDiscoveryConfig::default()
+        },
+    );
+    let from_disk: Vec<&str> = discovered
+        .rules
+        .iter()
+        .filter(|rule| rule.source_path.is_some())
+        .map(|rule| rule.name.as_str())
+        .collect();
+    assert_eq!(from_disk, ["open"]);
+
+    // The resolver decides on its own, also if a caller hands it every rule.
+    let every_rule = discover_rules(&ctx, &RuleDiscoveryConfig::default()).rules;
+    for uri in ["rule://secret", "rule://RULES@project"] {
+        let result = resolve_rule_uri(uri, &every_rule, &restricted);
+        assert!(
+            matches!(
+                result,
+                Err(ContextDiscoveryError::PathConfinementViolation { .. })
+            ),
+            "{uri}: {result:?}"
+        );
+    }
+    for uri in ["rule://open", "rule://sec-path-confinement"] {
+        resolve_rule_uri(uri, &every_rule, &restricted).expect(uri);
     }
 }
 
@@ -333,12 +386,17 @@ fn rule_uri_resolver_enforces_confinement_and_rejects_traversal() {
 
     let discovered = discover_rules(&ctx, &RuleDiscoveryConfig::default());
 
-    let disk_rule = resolve_rule_uri("rule://api-style", &discovered.rules).expect("resolve disk");
+    let disk_rule = resolve_rule_uri("rule://api-style", &discovered.rules, &unrestricted())
+        .expect("resolve disk");
     assert_eq!(disk_rule.rule_name, "api-style");
     assert_eq!(disk_rule.content, "Use snake_case JSON fields.");
 
-    let builtin_rule = resolve_rule_uri("rule://sec-path-confinement", &discovered.rules)
-        .expect("resolve bundled rule");
+    let builtin_rule = resolve_rule_uri(
+        "rule://sec-path-confinement",
+        &discovered.rules,
+        &unrestricted(),
+    )
+    .expect("resolve bundled rule");
     assert_eq!(builtin_rule.rule_name, "sec-path-confinement");
     assert!(builtin_rule.source_path.is_none());
 
@@ -353,7 +411,7 @@ fn rule_uri_resolver_enforces_confinement_and_rejects_traversal() {
         "rule://does-not-exist",
     ] {
         assert!(
-            resolve_rule_uri(invalid, &discovered.rules).is_err(),
+            resolve_rule_uri(invalid, &discovered.rules, &unrestricted()).is_err(),
             "expected error for `{invalid}`"
         );
     }
@@ -384,7 +442,7 @@ fn rule_uri_resolver_rejects_rule_file_replaced_with_escaping_symlink() {
     fs::remove_file(&rule_path).expect("remove original rule");
     symlink(&outside, &rule_path).expect("replace with escaping symlink");
 
-    let err = resolve_rule_uri("rule://swapped", &discovered.rules)
+    let err = resolve_rule_uri("rule://swapped", &discovered.rules, &unrestricted())
         .expect_err("must reject swapped escaping symlink");
     assert!(matches!(
         err,
@@ -516,7 +574,7 @@ fn rule_uri_resolver_rejects_intra_dir_symlink_directory_fifo_and_accepts_non_ca
     // 1. Replace rule file with intra-directory symlink.
     fs::remove_file(&intra_link_rule).expect("remove intra_link_rule");
     symlink(&sibling, &intra_link_rule).expect("create intra-directory symlink");
-    let err_intra = resolve_rule_uri("rule://intra-link", &discovered.rules)
+    let err_intra = resolve_rule_uri("rule://intra-link", &discovered.rules, &unrestricted())
         .expect_err("must reject intra-directory symlink");
     assert!(matches!(
         err_intra,
@@ -526,7 +584,7 @@ fn rule_uri_resolver_rejects_intra_dir_symlink_directory_fifo_and_accepts_non_ca
     // 2. Replace rule file with a directory.
     fs::remove_file(&dir_rule).expect("remove dir_rule");
     fs::create_dir(&dir_rule).expect("replace with directory");
-    let err_dir = resolve_rule_uri("rule://dir-swapped", &discovered.rules)
+    let err_dir = resolve_rule_uri("rule://dir-swapped", &discovered.rules, &unrestricted())
         .expect_err("must reject directory at rule path");
     assert!(matches!(
         err_dir,
@@ -540,7 +598,7 @@ fn rule_uri_resolver_rejects_intra_dir_symlink_directory_fifo_and_accepts_non_ca
         .status()
         .is_ok_and(|status| status.success())
     {
-        let err_fifo = resolve_rule_uri("rule://fifo-swapped", &discovered.rules)
+        let err_fifo = resolve_rule_uri("rule://fifo-swapped", &discovered.rules, &unrestricted())
             .expect_err("must reject FIFO at rule path without blocking");
         assert!(matches!(
             err_fifo,
@@ -573,7 +631,7 @@ fn rule_uri_resolver_rejects_intra_dir_symlink_directory_fifo_and_accepts_non_ca
     )
     .expect("parse user rule");
 
-    let resolved = resolve_rule_uri("rule://user-rule", &[user_rule])
+    let resolved = resolve_rule_uri("rule://user-rule", &[user_rule], &unrestricted())
         .expect("must resolve legitimate user rule under non-canonical parent");
     assert_eq!(resolved.content, "Legitimate user rule body.");
 }

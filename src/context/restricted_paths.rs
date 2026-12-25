@@ -136,6 +136,21 @@ impl RestrictedPathMatcher {
         canonicalize(path).is_ok_and(|real| self.is_restricted_absolute(&real))
     }
 
+    /// Whether discovery must leave out `path`, checked before it is read. Adds a warning if the
+    /// file exists.
+    pub(crate) fn skips(&self, path: &Path, warnings: &mut Vec<String>) -> bool {
+        if !self.is_restricted_path(path) {
+            return false;
+        }
+        if path.symlink_metadata().is_ok() {
+            warnings.push(format!(
+                "skipping `{}`: matches `restricted_paths`",
+                path.display()
+            ));
+        }
+        true
+    }
+
     fn is_restricted_below_root(&self, path: &Path) -> bool {
         let Some(target) = normalize_relative_segments(path) else {
             return true;

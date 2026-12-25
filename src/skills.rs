@@ -23,6 +23,7 @@ pub use self::{
     uri::{ResolvedSkillResource, SKILL_URI_SCHEME, resolve_skill_uri},
 };
 use crate::{
+    context::RestrictedPathMatcher,
     frontmatter::{FrontmatterValue, parse_frontmatter},
     fs_utils::{
         DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel,
@@ -148,6 +149,9 @@ pub struct SkillDiscoveryConfig {
     pub max_file_bytes: usize,
     /// Maximum subdirectories inspected per skills directory (`CS-37`).
     pub max_entries_per_dir: usize,
+    /// Workspace-relative, absolute, or `~`-prefixed paths whose skills must be skipped unread with
+    /// a warning (`R13`, `CS-48`).
+    pub restricted_paths: Vec<String>,
 }
 
 impl Default for SkillDiscoveryConfig {
@@ -162,6 +166,7 @@ impl Default for SkillDiscoveryConfig {
             disabled_skills: Vec::new(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_entries_per_dir: DEFAULT_MAX_DIR_ENTRIES,
+            restricted_paths: Vec::new(),
         }
     }
 }
@@ -204,6 +209,7 @@ pub fn discover_skills(
     }
 
     let ancestors = ctx.project_ancestors();
+    let restricted = RestrictedPathMatcher::new(ctx.workspace_root(), &config.restricted_paths);
     let mut warnings = Vec::new();
     let mut candidates = Vec::new();
 
@@ -217,6 +223,7 @@ pub fn discover_skills(
                     level: DiscoveryLevel::Project,
                     require_description: true,
                     include_self: false,
+                    restricted: &restricted,
                     config,
                 },
                 &mut candidates,
@@ -234,6 +241,7 @@ pub fn discover_skills(
                     level: DiscoveryLevel::User,
                     require_description: true,
                     include_self: false,
+                    restricted: &restricted,
                     config,
                 },
                 &mut candidates,
@@ -251,6 +259,7 @@ pub fn discover_skills(
                     level: DiscoveryLevel::Project,
                     require_description: false,
                     include_self: false,
+                    restricted: &restricted,
                     config,
                 },
                 &mut candidates,
@@ -269,6 +278,7 @@ pub fn discover_skills(
                         level: DiscoveryLevel::Project,
                         require_description: false,
                         include_self: false,
+                        restricted: &restricted,
                         config,
                     },
                     &mut candidates,
@@ -288,6 +298,7 @@ pub fn discover_skills(
                         level: DiscoveryLevel::User,
                         require_description: false,
                         include_self: false,
+                        restricted: &restricted,
                         config,
                     },
                     &mut candidates,
@@ -306,6 +317,7 @@ pub fn discover_skills(
                     level: DiscoveryLevel::Project,
                     require_description: false,
                     include_self: false,
+                    restricted: &restricted,
                     config,
                 },
                 &mut candidates,
@@ -323,6 +335,7 @@ pub fn discover_skills(
                     level: DiscoveryLevel::Project,
                     require_description: false,
                     include_self: false,
+                    restricted: &restricted,
                     config,
                 },
                 &mut candidates,
@@ -340,6 +353,7 @@ pub fn discover_skills(
                 level: DiscoveryLevel::User,
                 require_description: true,
                 include_self: true,
+                restricted: &restricted,
                 config,
             },
             &mut candidates,
@@ -419,6 +433,7 @@ struct SkillScanSpec<'scope> {
     level: DiscoveryLevel,
     require_description: bool,
     include_self: bool,
+    restricted: &'scope RestrictedPathMatcher,
     config: &'scope SkillDiscoveryConfig,
 }
 
@@ -494,6 +509,10 @@ fn load_single_skill(
     let skill_dir = join_fs_rel(spec.anchor_dir, skill_rel_dir);
     let skill_file_rel = join_rel_path(skill_rel_dir, "SKILL.md");
     let skill_file = skill_dir.join("SKILL.md");
+    if spec.restricted.skips(&skill_file, warnings) {
+        return;
+    }
+
     let content = match read_confined_utf8(safe_anchor, &skill_file_rel, spec.config.max_file_bytes)
     {
         SafeTextRead::Missing => return,
