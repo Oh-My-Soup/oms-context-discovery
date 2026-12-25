@@ -5,7 +5,7 @@ use std::fs;
 use oms_context_discovery::{
     AtImportConfig, AtImportWarning, ContextDiscoveryConfig, ContextDiscoveryError,
     ContextSourceKind, DiscoveryContext, DiscoveryContextOptions, discover_project_context,
-    expand_at_imports,
+    expand_at_imports, expand_at_imports_with_restricted_paths,
 };
 use oms_platform_user::canonicalize;
 use tempfile::TempDir;
@@ -562,4 +562,187 @@ fn exclude_agents_md_filters_before_containment_deduplication() {
         subagent.files[0].content.trim(),
         "Shared ancestor Claude guidance."
     );
+}
+
+#[test]
+fn at_import_with_restricted_paths_blocks_direct_transitive_and_case_variant_targets() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    write_file(&repo.join("private/four.md"), "PRIVATE_CASE_SECRET_444");
+    write_file(&repo.join("secrets/one.md"), "SECRETS_DIR_SECRET_111");
+    write_file(&repo.join("secrets2/allowed.md"), "SIBLING_ALLOWED_222");
+    write_file(
+        &repo.join("docs/public.md"),
+        "PUBLIC_DOC_TEXT\n@../private/four.md\n",
+    );
+    let entry = repo.join("AGENTS.md");
+    let canonical_private_file = canonicalize(&repo.join("private/four.md"))
+        .expect("canonicalize private file")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let canonical_private_token = canonical_private_file
+        .strip_prefix("//?/")
+        .unwrap_or(&canonical_private_file)
+        .replace(' ', "\\ ");
+    let root_text = format!(
+        "Intro\n@private/four.md\n@secrets/one.md\n@docs/public.md\n@secrets2/allowed.md\n@{canonical_private_token}\n"
+    );
+    write_file(&entry, &root_text);
+
+    let restricted = vec!["Private".to_owned(), "Secrets".to_owned()];
+    let expanded = expand_at_imports_with_restricted_paths(
+        &root_text,
+        &entry,
+        &repo,
+        AtImportConfig::default(),
+        &restricted,
+    )
+    .expect("expand with restricted paths");
+
+    assert!(
+        !expanded.content.contains("PRIVATE_CASE_SECRET_444"),
+        "case-variant restricted file leaked: {}",
+        expanded.content
+    );
+    assert!(
+        !expanded.content.contains("SECRETS_DIR_SECRET_111"),
+        "restricted secrets file leaked: {}",
+        expanded.content
+    );
+    assert!(expanded.content.contains("PUBLIC_DOC_TEXT"));
+    assert!(expanded.content.contains("SIBLING_ALLOWED_222"));
+
+    let restricted_warnings: Vec<&str> = expanded
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            AtImportWarning::RestrictedPath { rel_path, .. } => Some(rel_path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        restricted_warnings.len(),
+        4,
+        "expected 4 RestrictedPath warnings (direct private, direct secrets, transitive private, absolute private), got: {:?}",
+        expanded.warnings
+    );
+}
+
+#[test]
+fn discover_project_context_filters_restricted_files_imports_and_nested_agents_md() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    write_file(&repo.join("private/four.md"), "PRIVATE_SECRET_BODY");
+    write_file(&repo.join("secrets/AGENTS.md"), "RESTRICTED_NESTED_AGENTS");
+    write_file(&repo.join("public/AGENTS.md"), "PUBLIC_NESTED_AGENTS");
+    write_file(&repo.join("docs/guide.md"), "PUBLIC_GUIDE");
+    write_file(
+        &repo.join("AGENTS.md"),
+        "# Repo\n@private/four.md\n@docs/guide.md\n",
+    );
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let discovered = discover_project_context(
+        &ctx,
+        &ContextDiscoveryConfig {
+            restricted_paths: vec!["Private".to_owned(), "Secrets".to_owned()],
+            ..ContextDiscoveryConfig::default()
+        },
+    )
+    .expect("discover with restricted paths");
+
+    assert_eq!(discovered.files.len(), 1);
+    assert!(discovered.files[0].content.contains("PUBLIC_GUIDE"));
+    assert!(!discovered.files[0].content.contains("PRIVATE_SECRET_BODY"));
+    assert!(
+        discovered
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("restricted_paths")),
+        "expected restricted_paths warning, got: {:?}",
+        discovered.warnings
+    );
+    assert_eq!(
+        discovered.nested_agents_md,
+        vec!["public/AGENTS.md".to_owned()],
+        "restricted nested AGENTS.md must be omitted"
+    );
+
+    // When `cwd` itself is inside a restricted directory (even with differing case), its own
+    // AGENTS.md must be skipped unread with a warning.
+    let restricted_cwd_ctx =
+        DiscoveryContext::with_options(repo.join("secrets"), isolated_options(&sandbox))
+            .expect("restricted cwd ctx");
+    let from_restricted = discover_project_context(
+        &restricted_cwd_ctx,
+        &ContextDiscoveryConfig {
+            restricted_paths: vec!["Secrets".to_owned()],
+            ..ContextDiscoveryConfig::default()
+        },
+    )
+    .expect("discover from restricted cwd");
+    assert!(
+        !from_restricted
+            .files
+            .iter()
+            .any(|file| file.content.contains("RESTRICTED_NESTED_AGENTS")),
+        "context file inside restricted directory must never be loaded"
+    );
+    assert!(
+        from_restricted
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("restricted_paths")),
+        "expected warning for skipped context file: {:?}",
+        from_restricted.warnings
+    );
+}
+
+#[test]
+fn restricted_paths_fail_closed_on_parent_traversal_and_match_absolute_case_variants() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    write_file(&repo.join("private/four.md"), "ABS_PRIVATE_SECRET");
+    write_file(&repo.join("docs/public.md"), "PUBLIC_CONTENT");
+    let entry = repo.join("AGENTS.md");
+    let text = "@private/four.md\n@docs/public.md\n";
+    write_file(&entry, text);
+
+    // Absolute restricted path with different segment casing blocks `@private/four.md` while
+    // allowing `@docs/public.md`.
+    let abs_private = repo.join("Private").to_string_lossy().into_owned();
+    let abs_res = expand_at_imports_with_restricted_paths(
+        text,
+        &entry,
+        &repo,
+        AtImportConfig::default(),
+        &[abs_private],
+    )
+    .expect("expand with absolute restricted path");
+    assert!(!abs_res.content.contains("ABS_PRIVATE_SECRET"));
+    assert!(abs_res.content.contains("PUBLIC_CONTENT"));
+    assert!(
+        abs_res
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, AtImportWarning::RestrictedPath { .. }))
+    );
+
+    // Uncomparable `..` entry fails closed across every import.
+    let traversal_res = expand_at_imports_with_restricted_paths(
+        text,
+        &entry,
+        &repo,
+        AtImportConfig::default(),
+        &["../outside".to_owned()],
+    )
+    .expect("expand with traversal restricted entry");
+    assert!(!traversal_res.content.contains("ABS_PRIVATE_SECRET"));
+    assert!(!traversal_res.content.contains("PUBLIC_CONTENT"));
+    assert_eq!(traversal_res.expansions, 0);
 }

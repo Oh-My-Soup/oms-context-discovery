@@ -41,8 +41,8 @@ pub use context::{
     ContextSourceKind, DEFAULT_MAX_AT_IMPORT_DEPTH, DEFAULT_MAX_AT_IMPORT_EXPANSIONS,
     DEFAULT_MAX_AT_IMPORT_TOTAL_BYTES, DEFAULT_NESTED_AGENTS_MAX_DEPTH,
     DEFAULT_NESTED_AGENTS_MAX_ENTRIES, MAX_NESTED_AGENTS_MD, ProjectContextDiscovery,
-    dedupe_contained_context_files, discover_nested_agents_md, discover_project_context,
-    expand_at_imports,
+    RestrictedPathMatcher, dedupe_contained_context_files, discover_nested_agents_md,
+    discover_project_context, expand_at_imports, expand_at_imports_with_restricted_paths,
 };
 pub use ecosystem::{
     AGENT_PLUGIN_MANIFEST_SCHEMA, AGENT_PLUGIN_MCP_SCHEMA, ClaudeEcosystemOutput,
@@ -76,10 +76,11 @@ pub use prompt::{
     ModelPromptOverride, OverrideContent, PRAGMATIC_PERSONALITY_SPEC, PersonalityPreset,
     RenderedPromptMessage, SystemPromptBuilder, SystemPromptOverrideSource, SystemPromptPlacement,
     TitleSystemPrompt, WorkspaceTreeConfig, WorkspaceTreeSummary, build_workspace_tree,
-    compose_append_prompt, discover_append_system_prompt, discover_system_prompt_override,
-    discover_title_system_prompt, format_bytes, format_millicores, format_unix_secs_utc,
-    match_model_override, parse_linux_meminfo_total_bytes, read_cgroup_limits_from_root,
-    resolve_personality_block,
+    compose_append_prompt, discover_append_system_prompt,
+    discover_append_system_prompt_with_restricted_paths, discover_system_prompt_override,
+    discover_system_prompt_override_with_restricted_paths, discover_title_system_prompt,
+    format_bytes, format_millicores, format_unix_secs_utc, match_model_override,
+    parse_linux_meminfo_total_bytes, read_cgroup_limits_from_root, resolve_personality_block,
 };
 pub use prompts::{
     DEFAULT_MAX_EXPANDED_PROMPT_BYTES, ExpandedPromptTemplate, MAX_DISCOVERED_PROMPT_TEMPLATES,
