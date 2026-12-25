@@ -1,5 +1,5 @@
 //! Read-only `OpenSSH` host inventory discovery (`~/.ssh/config` and optional system config)
-//! (`[P1-08]`, `CS-34`, `CS-37`, `CS-48`, `CS-54`).
+//! (`CS-34`, `CS-37`, `CS-48`, `CS-54`).
 //!
 //! Security guarantees:
 //! - Strictly read-only metadata inventory via `SafeDir` and `walk_confined` (refuses symlinked

@@ -1,4 +1,4 @@
-//! Declarative `OpenAI` Codex discovery provider for `.codex/` and `~/.codex/` (`[P1-08]`, `R16`).
+//! Declarative `OpenAI` Codex discovery provider for `.codex/` and `~/.codex/` (`R16`).
 //!
 //! Purely declarative: discovers instructions (`AGENTS.md`, `instructions.md`,
 //! `instructions/*.md`), prompt templates (`prompts/**/*.md`), skills (`skills/*/SKILL.md`),

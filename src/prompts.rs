@@ -1,6 +1,6 @@
 //! Reusable `/prompts:<name>` Markdown prompt templates: multi-ecosystem discovery, YAML
 //! frontmatter parsing, positional & named argument expansion, and TUI/CLI fuzzy lookup
-//! (`[P1-08]`, `CS-34`, `CS-37`, `CS-48`, `R13`, `R16`).
+//! (`CS-34`, `CS-37`, `CS-48`, `R13`, `R16`).
 //!
 //! Discovers declarative `.md` templates strictly via `oms-platform-fs-safe::SafeDir` and
 //! `walk_confined` across:

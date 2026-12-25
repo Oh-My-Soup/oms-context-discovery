@@ -1,5 +1,5 @@
 //! Closed Agent Plugins 1.0.0 `mcp.json` schema parser & confinement validator
-//! (`[P1-08]`, `CS-34`, `CS-37`, `CS-48`, `CS-54`, `R19`).
+//! (`CS-34`, `CS-37`, `CS-48`, `CS-54`, `R19`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},

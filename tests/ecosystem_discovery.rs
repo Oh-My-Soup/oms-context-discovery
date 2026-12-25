@@ -1,4 +1,4 @@
-//! Integration tests for Phase 2 declarative multi-ecosystem discovery across `.claude`/`~/.claude`,
+//! Integration tests for declarative multi-ecosystem discovery across `.claude`/`~/.claude`,
 //! `.codex`/`~/.codex`, `.opencode`/`~/.config/opencode`, and `.mcp.json`, including precedence
 //! resolution, provenance, untrusted-content framing, secret redaction, symlink refusal, and
 //! bounded scanning.
@@ -10,7 +10,7 @@ use oms_context_discovery::{
     DiscoveryContextOptions, DiscoveryEcosystem, DiscoveryLevel, EcosystemDiscoveryConfig,
     McpTransportKind, PrecedenceOrder, REDACTED_SECRET_SENTINEL, discover_claude_ecosystem,
     discover_codex_ecosystem, discover_ecosystem, discover_opencode_ecosystem,
-    is_same_mcp_connection, tag_untrusted_content,
+    is_same_mcp_connection, redact_url_for_display, tag_untrusted_content,
 };
 use tempfile::TempDir;
 
@@ -1172,4 +1172,172 @@ fn redacts_delimited_multi_urls_single_dash_secret_flags_and_attached_header_fla
     assert!(server_debug.contains("pkg-name"));
     assert!(server_debug.contains("8080"));
     assert!(server_debug.contains("-H[REDACTED]"));
+}
+
+#[test]
+fn redacts_multi_urls_without_paths_in_key_value_and_bracketed_forms() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    write_file(
+        &repo.join(".claude/settings.json"),
+        r#"{
+            "proxy_map": "http=http://proxy.local:8080,https=https://u:kv-proxy-sec-1@proxy.local:8443",
+            "clean_then_backup_kv": "https://clean.example.com,backup=https://u:kv-backup-sec-2@b.com/y",
+            "both_creds_kv": "https://u1:kv-first-sec-3@a.com,backup=https://u2:kv-second-sec-4@b.com/y",
+            "markdown_brackets": "[https://clean.example.com](https://u:md-link-sec-5@b.com/y)",
+            "markdown_both_creds": "[https://u1:md-first-sec-6@a.com](https://u2:md-second-sec-7@b.com/y)",
+            "parens_comma": "(https://clean.example.com),(https://u:paren-sec-8@b.com/y)",
+            "parens_both_creds": "(https://u1:paren-first-sec-9@a.com),(https://u2:paren-second-sec-10@b.com/y)",
+            "braces_semi": "{https://clean.example.com};{https://u:brace-sec-11@b.com/y}",
+            "ipv6_cred_query": "https://u:ipv6-pass-sec-12@[2001:db8::1]:8443/mcp?token=ipv6-qsec-13",
+            "paren_in_userinfo": "https://u:pass)paren-pw-sec-14@a.com/x",
+            "mcpServers": {
+                "proxy-cli": {
+                    "command": "my-proxy-cli",
+                    "args": [
+                        "--proxy=http=http://proxy.local:8080,https=https://u:arg-kv-sec-15@proxy.local:8443",
+                        "https://u1:arg-first-sec-16@a.com,backup=https://u2:arg-second-sec-17@b.com/y",
+                        "[https://clean.example.com](https://u:arg-md-sec-18@b.com/y)",
+                        "(https://clean.example.com),(https://u:arg-paren-sec-19@b.com/y)"
+                    ]
+                },
+                "multi-url-remote": {
+                    "type": "http",
+                    "url": "https://clean.example.com,backup=https://u:remote-url-sec-20@b.com/y"
+                }
+            }
+        }"#,
+    );
+
+    let res = discover_ecosystem(
+        &ctx,
+        &EcosystemDiscoveryConfig {
+            include_user_scopes: false,
+            ..EcosystemDiscoveryConfig::default()
+        },
+    );
+
+    let settings = res
+        .settings
+        .iter()
+        .find(|entry| entry.source.ecosystem == DiscoveryEcosystem::Claude)
+        .expect("claude settings");
+    let settings_json = serde_json::to_string(&settings.redacted_data).expect("serialize");
+    let settings_debug = format!("{settings:?}");
+
+    let proxy_cli = res
+        .mcp_servers
+        .items
+        .iter()
+        .find(|entry| entry.name == "proxy-cli")
+        .expect("proxy-cli");
+    let proxy_cli_debug = format!("{proxy_cli:?}");
+
+    let remote_srv = res
+        .mcp_servers
+        .items
+        .iter()
+        .find(|entry| entry.name == "multi-url-remote")
+        .expect("multi-url-remote");
+    let remote_debug = format!("{remote_srv:?}");
+    let remote_display = format!("{remote_srv}");
+
+    let all_secrets = [
+        "kv-proxy-sec-1",
+        "kv-backup-sec-2",
+        "kv-first-sec-3",
+        "kv-second-sec-4",
+        "md-link-sec-5",
+        "md-first-sec-6",
+        "md-second-sec-7",
+        "paren-sec-8",
+        "paren-first-sec-9",
+        "paren-second-sec-10",
+        "brace-sec-11",
+        "ipv6-pass-sec-12",
+        "ipv6-qsec-13",
+        "paren-pw-sec-14",
+        "arg-kv-sec-15",
+        "arg-first-sec-16",
+        "arg-second-sec-17",
+        "arg-md-sec-18",
+        "arg-paren-sec-19",
+        "remote-url-sec-20",
+    ];
+
+    for secret in all_secrets {
+        assert!(
+            !settings_json.contains(secret),
+            "settings JSON leaked `{secret}`: {settings_json}"
+        );
+        assert!(
+            !settings_debug.contains(secret),
+            "settings Debug leaked `{secret}`"
+        );
+        assert!(
+            !proxy_cli_debug.contains(secret),
+            "McpServerDescriptor Debug (args) leaked `{secret}`: {proxy_cli_debug}"
+        );
+        assert!(
+            !remote_debug.contains(secret),
+            "McpServerDescriptor Debug (url) leaked `{secret}`: {remote_debug}"
+        );
+        assert!(
+            !remote_display.contains(secret),
+            "McpServerDescriptor Display (url) leaked `{secret}`: {remote_display}"
+        );
+    }
+
+    assert_eq!(
+        settings.redacted_data["proxy_map"].as_str(),
+        Some("http=http://proxy.local:8080,https=https://[REDACTED]@proxy.local:8443")
+    );
+    assert_eq!(
+        settings.redacted_data["clean_then_backup_kv"].as_str(),
+        Some("https://clean.example.com,backup=https://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        settings.redacted_data["both_creds_kv"].as_str(),
+        Some("https://[REDACTED]@a.com,backup=https://[REDACTED]@b.com/y")
+    );
+    assert_eq!(
+        settings.redacted_data["markdown_brackets"].as_str(),
+        Some("[https://clean.example.com](https://[REDACTED]@b.com/y)")
+    );
+    assert_eq!(
+        settings.redacted_data["markdown_both_creds"].as_str(),
+        Some("[https://[REDACTED]@a.com](https://[REDACTED]@b.com/y)")
+    );
+    assert_eq!(
+        settings.redacted_data["parens_comma"].as_str(),
+        Some("(https://clean.example.com),(https://[REDACTED]@b.com/y)")
+    );
+    assert_eq!(
+        settings.redacted_data["parens_both_creds"].as_str(),
+        Some("(https://[REDACTED]@a.com),(https://[REDACTED]@b.com/y)")
+    );
+    assert_eq!(
+        settings.redacted_data["braces_semi"].as_str(),
+        Some("{https://clean.example.com};{https://[REDACTED]@b.com/y}")
+    );
+    assert_eq!(
+        settings.redacted_data["ipv6_cred_query"].as_str(),
+        Some("https://[REDACTED]@[2001:db8::1]:8443/mcp?[REDACTED]")
+    );
+    assert_eq!(
+        settings.redacted_data["paren_in_userinfo"].as_str(),
+        Some("https://[REDACTED]@a.com/x")
+    );
+
+    assert_eq!(
+        redact_url_for_display("https://clean.example.com,backup=https://u:direct-sec@b.com/y"),
+        "https://clean.example.com,backup=https://[REDACTED]@b.com/y"
+    );
+    assert_eq!(
+        redact_url_for_display("https://clean.example.com,://u:malformed-sec@b.com/y"),
+        REDACTED_SECRET_SENTINEL
+    );
 }

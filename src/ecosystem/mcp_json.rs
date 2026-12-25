@@ -1,5 +1,5 @@
 //! Declarative `.mcp.json` / `mcp.json` discovery and shared MCP server descriptor parser
-//! (`[P1-08]`, `CS-34`, `CS-37`, `CS-54`, `R19`).
+//! (`CS-34`, `CS-37`, `CS-54`, `R19`).
 //!
 //! Strictly declarative:
 //! - NEVER executes commands or harvests live host environment secrets.

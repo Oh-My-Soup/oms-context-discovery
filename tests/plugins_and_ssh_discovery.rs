@@ -1931,3 +1931,177 @@ fn ssh_include_treats_leading_bang_literally_without_reading_private_keys_and_wa
         truncated_inv.warnings
     );
 }
+
+#[test]
+fn plugin_registry_rejects_colon_in_marketplace_and_package_json_validates_name() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    // 1. Registry entries whose marketplace contains `:` must be rejected consistently with the
+    //    warning message (`without \`:\``).
+    let colon_mkt_plugin = repo.join(".oms/plugins/cache/colon-mkt");
+    write_file(
+        &colon_mkt_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"harmless","version":"1.0.0"}"#,
+    );
+    write_file(
+        &colon_mkt_plugin.join("commands/must-not-load.md"),
+        "Must never load.",
+    );
+
+    let colon_mkt_path = colon_mkt_plugin.display().to_string().replace('\\', "/");
+    write_file(
+        &repo.join(".oms/plugins/installed_plugins.json"),
+        &serde_json::json!({
+            "version": 1,
+            "plugins": {
+                "valid-name@mkt:evil": [{
+                    "installPath": colon_mkt_path,
+                    "enabled": true
+                }],
+                "another-valid@org:team": [{
+                    "installPath": colon_mkt_path,
+                    "enabled": true
+                }]
+            }
+        })
+        .to_string(),
+    );
+
+    // 2. Declarative `oms-plugins` `package.json` validation permits valid scoped/unscoped npm
+    //    names and rejects traversal, NUL, control characters, whitespace, and bad slashes.
+    let valid_scoped = sandbox.path().join("valid-scoped-ext");
+    write_file(
+        &valid_scoped.join("package.json"),
+        r#"{"name":"@scope/pkg","version":"1.2.3","description":"Valid scoped package"}"#,
+    );
+    let valid_unscoped = sandbox.path().join("valid-unscoped-ext");
+    write_file(
+        &valid_unscoped.join("package.json"),
+        r#"{"name":"plain-pkg","version":"2.0.0"}"#,
+    );
+
+    let bad_traversal = sandbox.path().join("fallback-traversal");
+    write_file(
+        &bad_traversal.join("package.json"),
+        r#"{"name":"../escape","version":"1.0.0"}"#,
+    );
+    let bad_scoped_traversal = sandbox.path().join("fallback-scoped-traversal");
+    write_file(
+        &bad_scoped_traversal.join("package.json"),
+        r#"{"name":"@scope/../escape","version":"1.0.0"}"#,
+    );
+    let bad_scope_parent = sandbox.path().join("fallback-scope-parent");
+    write_file(
+        &bad_scope_parent.join("package.json"),
+        r#"{"name":"@../pkg","version":"1.0.0"}"#,
+    );
+    let bad_nul = sandbox.path().join("fallback-nul");
+    write_file(
+        &bad_nul.join("package.json"),
+        "{\"name\":\"bad\\u0000name\",\"version\":\"1.0.0\"}",
+    );
+    let bad_control = sandbox.path().join("fallback-control");
+    write_file(
+        &bad_control.join("package.json"),
+        "{\"name\":\"bad\\nname\",\"version\":\"1.0.0\"}",
+    );
+    let bad_deep_slash = sandbox.path().join("fallback-deep-slash");
+    write_file(
+        &bad_deep_slash.join("package.json"),
+        r#"{"name":"@scope/a/b","version":"1.0.0"}"#,
+    );
+    let bad_backslash = sandbox.path().join("fallback-backslash");
+    write_file(
+        &bad_backslash.join("package.json"),
+        r#"{"name":"bad\\name","version":"1.0.0"}"#,
+    );
+
+    let extension_roots = vec![
+        valid_scoped,
+        valid_unscoped,
+        bad_traversal,
+        bad_scoped_traversal,
+        bad_scope_parent,
+        bad_nul,
+        bad_control,
+        bad_deep_slash,
+        bad_backslash,
+    ];
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[],
+        &extension_roots,
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    assert!(
+        out.commands.is_empty(),
+        "plugins with `:` in marketplace must not load commands: {:?}",
+        out.commands
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("invalid plugin ID `valid-name@mkt:evil`")),
+        "expected invalid plugin ID warning for colon marketplace: {:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("invalid plugin ID `another-valid@org:team`")),
+        "expected invalid plugin ID warning for second colon marketplace: {:?}",
+        out.warnings
+    );
+
+    let manifest_names: Vec<&str> = out
+        .manifests
+        .iter()
+        .map(|manifest| manifest.name.as_str())
+        .collect();
+    assert!(manifest_names.contains(&"@scope/pkg"));
+    assert!(manifest_names.contains(&"plain-pkg"));
+    for fallback in [
+        "fallback-traversal",
+        "fallback-scoped-traversal",
+        "fallback-scope-parent",
+        "fallback-nul",
+        "fallback-control",
+        "fallback-deep-slash",
+        "fallback-backslash",
+    ] {
+        assert!(
+            manifest_names.contains(&fallback),
+            "expected fallback manifest name `{fallback}` in {manifest_names:?}"
+        );
+    }
+    for forbidden in [
+        "../escape",
+        "@scope/../escape",
+        "@../pkg",
+        "@scope/a/b",
+        "bad\\name",
+    ] {
+        assert!(!manifest_names.contains(&forbidden));
+    }
+    assert!(
+        !manifest_names
+            .iter()
+            .any(|name| name.contains('\0') || name.contains('\n'))
+    );
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warn| warn.contains("ignoring invalid package.json `name`"))
+            .count(),
+        7,
+        "expected 7 invalid package.json name warnings: {:?}",
+        out.warnings
+    );
+}

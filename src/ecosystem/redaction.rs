@@ -156,10 +156,31 @@ pub fn redact_url_for_display(raw_url: &str) -> String {
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return REDACTED_SECRET_SENTINEL.to_owned();
     };
+    let authority_and_path = match rest.find(['?', '#']) {
+        Some(idx) => rest.get(..idx).unwrap_or(rest),
+        None => rest,
+    };
+    if authority_and_path.contains("://") {
+        if is_valid_url_scheme(scheme) {
+            return redact_urls_in_text(trimmed);
+        }
+        return REDACTED_SECRET_SENTINEL.to_owned();
+    }
+    redact_single_url_for_display(trimmed)
+}
+
+fn redact_single_url_for_display(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return REDACTED_SECRET_SENTINEL.to_owned();
+    };
     let (authority_and_path, has_query_or_frag) = match rest.find(['?', '#']) {
         Some(idx) => (rest.get(..idx).unwrap_or(rest), true),
         None => (rest, false),
     };
+    if authority_and_path.contains("://") {
+        return REDACTED_SECRET_SENTINEL.to_owned();
+    }
     let sanitized_authority = match authority_and_path.find('/') {
         Some(slash_idx) => {
             let authority = authority_and_path.get(..slash_idx).unwrap_or("");
@@ -183,6 +204,14 @@ pub fn redact_url_for_display(raw_url: &str) -> String {
     } else {
         format!("{scheme}://{sanitized_authority}")
     }
+}
+
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    let bytes = scheme.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'+' | b'-' | b'.'))
 }
 
 /// Recursively redact sensitive keys, credentialed/query URLs, MCP `env`/`headers` maps, and
@@ -407,7 +436,7 @@ fn redact_urls_in_text(text: &str) -> String {
 
         out.push_str(text.get(cursor..scheme_start).unwrap_or(""));
         if url_contains_credentials_or_query(candidate_url) {
-            out.push_str(&redact_url_for_display(candidate_url));
+            out.push_str(&redact_single_url_for_display(candidate_url));
         } else {
             out.push_str(candidate_url);
         }
@@ -440,8 +469,7 @@ fn find_url_tail_end(tail: &str) -> usize {
                 return idx;
             }
         }
-        if seen_slash
-            && !in_query_or_fragment
+        if !in_query_or_fragment
             && ch.is_ascii_alphabetic()
             && starts_with_url_scheme(tail.get(idx..).unwrap_or(""))
         {
@@ -480,7 +508,7 @@ fn url_contains_credentials_or_query(url: &str) -> bool {
     let Some((_, rest)) = url.split_once("://") else {
         return false;
     };
-    if rest.contains('?') || rest.contains('#') {
+    if rest.contains('?') || rest.contains('#') || rest.contains("://") {
         return true;
     }
     let authority = rest.split('/').next().unwrap_or("");

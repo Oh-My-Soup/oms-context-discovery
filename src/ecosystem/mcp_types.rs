@@ -1,5 +1,5 @@
 //! Declarative MCP server descriptors, semantic connection equivalence, and secret-redacting
-//! `Debug`/`Display` implementations (`[P1-08]`, `CS-54`, `R19`).
+//! `Debug`/`Display` implementations (`CS-54`, `R19`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},

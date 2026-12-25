@@ -1,4 +1,4 @@
-//! Declarative Claude Code discovery provider for `.claude/` and `~/.claude/` (`[P1-08]`, `R16`).
+//! Declarative Claude Code discovery provider for `.claude/` and `~/.claude/` (`R16`).
 //!
 //! Purely declarative: discovers instructions (`CLAUDE.md`, `instructions/*.md`), slash commands
 //! (`commands/**/*.md`), skills (`skills/*/SKILL.md`), agent definitions (`agents/*.md`),

@@ -1,5 +1,5 @@
 //! Declarative plugin & extension-package discovery (`agent-plugins`, `claude-plugins`, and
-//! `oms-plugins`) (`[P1-08]`, `CS-34`, `CS-37`, `CS-48`, `R13`, `R16`).
+//! `oms-plugins`) (`CS-34`, `CS-37`, `CS-48`, `R13`, `R16`).
 //!
 //! Purely declarative: NEVER loads or executes `.js`, `.ts`, `.sh`, or binary hooks/tools.
 //! Every plugin directory and manifest-declared path is strictly confined through `SafeDir` and
@@ -110,7 +110,7 @@ pub(super) fn discover_plugins_provider(
                         candidate.path.display()
                     ));
                 }
-                // Fatally invalid Agent Plugins are rejected across ALL providers (spec §11.3).
+                // Fatally invalid Agent Plugins are rejected across ALL providers (Agent Plugins 1.0.0 §11.3).
                 continue;
             }
             AgentPluginRootStatus::Standard { manifest, warnings } => {
@@ -286,14 +286,19 @@ fn load_oms_extension_package(
     }
 
     // Read declarative package.json metadata if present (NEVER executing JS/TS entrypoints!).
-    let pkg_meta = read_declarative_package_json(safe_root, &candidate.path, limits.max_file_bytes)
-        .unwrap_or_else(|| PackageJsonMeta {
-            name: candidate.plugin_name.clone(),
-            version: candidate.version.clone(),
-            description: None,
-            license: None,
-            manifest_path: candidate.path.clone(),
-        });
+    let pkg_meta = read_declarative_package_json(
+        safe_root,
+        &candidate.path,
+        limits.max_file_bytes,
+        &mut output.warnings,
+    )
+    .unwrap_or_else(|| PackageJsonMeta {
+        name: candidate.plugin_name.clone(),
+        version: candidate.version.clone(),
+        description: None,
+        license: None,
+        manifest_path: candidate.path.clone(),
+    });
 
     if portable_allowed || !components.is_empty() {
         output.manifests.push(PluginManifestDescriptor {
@@ -326,6 +331,7 @@ fn read_declarative_package_json(
     safe_root: &SafeDir,
     root_dir: &Path,
     max_file_bytes: usize,
+    warnings: &mut Vec<String>,
 ) -> Option<PackageJsonMeta> {
     let SafeTextRead::Loaded { content, truncated } =
         read_confined_utf8(safe_root, "package.json", max_file_bytes)
@@ -337,12 +343,20 @@ fn read_declarative_package_json(
     }
     let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
     let obj = parsed.as_object()?;
-    let name = obj
+    let manifest_path = root_dir.join("package.json");
+    let raw_name = obj
         .get("name")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|val| !val.is_empty())
-        .map(ToOwned::to_owned)?;
+        .filter(|val| !val.is_empty())?;
+    if !is_valid_package_json_name(raw_name) {
+        warnings.push(format!(
+            "[oms-plugins] ignoring invalid package.json `name` {raw_name:?} in `{}`",
+            manifest_path.display()
+        ));
+        return None;
+    }
+    let name = raw_name.to_owned();
     let version = obj
         .get("version")
         .and_then(serde_json::Value::as_str)
@@ -360,8 +374,37 @@ fn read_declarative_package_json(
         version,
         description,
         license,
-        manifest_path: root_dir.join("package.json"),
+        manifest_path,
     })
+}
+
+fn is_valid_package_json_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 214
+        || name.contains('\0')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    if let Some(after_at) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = after_at.split_once('/') else {
+            return false;
+        };
+        is_valid_package_segment(scope) && !scope.contains('@') && is_valid_package_segment(pkg)
+    } else {
+        is_valid_package_segment(name)
+    }
+}
+
+fn is_valid_package_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains('/')
+        && !segment.contains('\\')
+        && !segment.contains("..")
 }
 
 fn load_claude_marketplace_plugin(

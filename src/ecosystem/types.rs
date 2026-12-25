@@ -46,7 +46,7 @@ pub const MAX_ECOSYSTEM_PLUGINS: usize = 256;
 /// Maximum SSH host inventory entries collected in a single pass (`CS-37`).
 pub const MAX_SSH_HOSTS: usize = 512;
 
-/// Source ecosystem participating in Phase 2 declarative multi-ecosystem discovery (`[P1-08]`).
+/// Source ecosystem participating in declarative multi-ecosystem discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscoveryEcosystem {
@@ -189,7 +189,7 @@ impl ContentTrustTag {
     }
 }
 
-/// Explicit provenance metadata attached to every multi-ecosystem discovered item (`[P1-08]`, `R13`).
+/// Explicit provenance metadata attached to every multi-ecosystem discovered item (`R13`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoverySource {
     /// Ecosystem that supplied this resource.
@@ -381,7 +381,7 @@ pub struct DiscoveredSkillEntry {
 }
 
 impl DiscoveredSkillEntry {
-    /// Convert into a Wave 1 [`Skill`] descriptor for `SystemPromptBuilder` and `skill://` interop.
+    /// Convert into a core [`Skill`] descriptor for `SystemPromptBuilder` and `skill://` interop.
     pub fn to_skill(&self) -> Skill {
         let provider = match self.source.ecosystem {
             DiscoveryEcosystem::Oms | DiscoveryEcosystem::OmsPlugins => SkillProvider::Native,
@@ -429,7 +429,7 @@ pub struct DiscoveredCommandEntry {
 }
 
 impl DiscoveredCommandEntry {
-    /// Convert into a Wave 1 [`SlashCommand`] for existing slash-command expansion interop.
+    /// Convert into a core [`SlashCommand`] for existing slash-command expansion interop.
     pub fn to_slash_command(&self) -> SlashCommand {
         let provider = match self.source.ecosystem {
             DiscoveryEcosystem::Oms | DiscoveryEcosystem::OmsPlugins => {

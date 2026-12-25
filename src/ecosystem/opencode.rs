@@ -1,5 +1,5 @@
 //! Declarative `OpenCode` discovery provider for `.opencode/`, `opencode.json[c]`, and
-//! `~/.config/opencode/` (`[P1-08]`, `CS-34`, `CS-37`, `CS-54`, `R16`, `R19`).
+//! `~/.config/opencode/` (`CS-34`, `CS-37`, `CS-54`, `R16`, `R19`).
 //!
 //! Includes a bounded pure-Rust JSONC comment/trailing-comma preprocessor, deep-merged
 //! multi-layer MCP config resolution (`opencode.json` -> `opencode.jsonc` ->

@@ -1,5 +1,5 @@
-//! `[P1-08]` Phase 2 — Declarative Multi-Ecosystem Discovery, Precedence/Deduplication
-//! Resolution, Explicit `DiscoverySource` Provenance, and `R13` Untrusted-Content Tagging.
+//! Declarative Multi-Ecosystem Discovery, Precedence/Deduplication Resolution, Explicit
+//! `DiscoverySource` Provenance, and `R13` Untrusted-Content Tagging.
 //!
 //! Pure-Rust, strictly declarative discovery across:
 //! - `.claude/` & `~/.claude/` (instructions, commands, skills, agents, redacted settings, MCP)
@@ -116,7 +116,7 @@ impl Default for EcosystemDiscoveryConfig {
     }
 }
 
-/// Complete deduplicated result of Phase 2 declarative multi-ecosystem discovery (`[P1-08]`).
+/// Complete deduplicated result of declarative multi-ecosystem discovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EcosystemDiscoveryResult {
     /// Deduplicated declarative instructions across enabled ecosystems.
@@ -141,7 +141,7 @@ pub struct EcosystemDiscoveryResult {
     pub warnings: Vec<String>,
 }
 
-/// Run Phase 2 declarative multi-ecosystem discovery anchored at `ctx`, resolving cross-ecosystem
+/// Run declarative multi-ecosystem discovery anchored at `ctx`, resolving cross-ecosystem
 /// precedence and deduplication with explicit [`DiscoverySource`] provenance and `R13` trust tags.
 pub fn discover_ecosystem(
     ctx: &DiscoveryContext,

@@ -1,5 +1,5 @@
-//! Agent Plugins 1.0.0 standard validation & confined discovery (`[P1-08]`, `CS-34`, `CS-37`,
-//! `CS-48`, `CS-54`, `R13`, `R16`).
+//! Agent Plugins 1.0.0 standard validation & confined discovery (`CS-34`, `CS-37`, `CS-48`,
+//! `CS-54`, `R13`, `R16`).
 //!
 //! Implements the closed Agent Plugins 1.0.0 schema for `plugin.json`, `skills/*/SKILL.md`
 //! (Agent Skills closed frontmatter schema), and `mcp.json` (in submodule `mcp`).

@@ -1,8 +1,8 @@
 //! `oms-context-discovery` — Project context discovery, recursive `@import` expansion,
 //! `SKILL.md` skills & confined `skill://` URI resolution, declarative Markdown slash commands,
 //! rules discovery/bucketing & confined `rule://` URI resolution, modular system prompt
-//! construction (`[P0-10, P0-11, P0-12, P0-13]`), Phase 2 declarative multi-ecosystem discovery
-//! (`[P1-08]`), and `/prompts:<name>` reusable prompt templates.
+//! construction, declarative multi-ecosystem discovery, and `/prompts:<name>` reusable prompt
+//! templates.
 //!
 //! # Security & Engineering Guarantees
 //! - `#![forbid(unsafe_code)]` across the entire crate (`CS-15`, `CS-64`).

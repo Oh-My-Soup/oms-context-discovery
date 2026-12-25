@@ -1,6 +1,6 @@
 //! Plugin and extension root enumeration across explicit `--plugin-dir` roots,
 //! `installed_plugins.json` registries, and configured extension directories
-//! (`[P1-08]`, `CS-34`, `CS-37`, `CS-48`).
+//! (`CS-34`, `CS-37`, `CS-48`).
 
 use std::{
     collections::BTreeSet,
@@ -310,7 +310,7 @@ fn load_registry_file(
             ));
             continue;
         };
-        if !is_valid_plugin_namespace(plugin_name) || !is_valid_command_or_agent_name(marketplace) {
+        if !is_valid_plugin_namespace(plugin_name) || !is_valid_plugin_namespace(marketplace) {
             warnings.push(format!(
                 "invalid plugin ID `{plugin_id}` in `{}`: plugin name and marketplace must be valid non-empty identifiers without `:`",
                 full_path.display()
