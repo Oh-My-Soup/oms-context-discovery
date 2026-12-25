@@ -7,7 +7,8 @@ use std::{
 };
 
 use oms_platform_fs_safe::{
-    ConfinedRoot, DirEntryInfo, EntryKind, FsSafeError, SafeDir, validate_relative_path,
+    ConfinedRoot, DirEntryInfo, EntryKind, FsSafeError, SafeDir, WalkConfig, WalkReport,
+    validate_relative_path, walk_confined,
 };
 use oms_platform_user::{canonicalize, home_dir};
 use serde::{Deserialize, Serialize};
@@ -391,6 +392,39 @@ pub(crate) fn list_confined_subdir(
         Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Recursively walk relative subdirectory `rel_dir` strictly beneath `safe_anchor` using
+/// [`walk_confined`], verifying every intermediate directory component without following symlinks.
+///
+/// Returns `Ok(None)` if `rel_dir` does not exist or is not a directory, or `Err(reason)` if a
+/// symlink or confinement violation blocks traversal. Callers should subsequently read discovered
+/// files through `safe_anchor` via [`read_confined_utf8`] so the full relative component chain is
+/// re-verified atomically at open time.
+pub(crate) fn walk_confined_subdir(
+    safe_anchor: &SafeDir,
+    anchor_dir: &Path,
+    rel_dir: &str,
+    walk_config: &WalkConfig,
+) -> Result<Option<WalkReport>, String> {
+    if rel_dir.is_empty() {
+        return walk_confined(safe_anchor, walk_config)
+            .map(Some)
+            .map_err(|error| error.to_string());
+    }
+    // Verify every intermediate component of `rel_dir` without following symlinks first.
+    if list_confined_subdir(safe_anchor, rel_dir, 1)?.is_none() {
+        return Ok(None);
+    }
+    let sub_path = join_fs_rel(anchor_dir, rel_dir);
+    let sub_dir = match SafeDir::open(&sub_path) {
+        Ok(opened) => opened,
+        Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    walk_confined(&sub_dir, walk_config)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 /// Join two forward-slash relative path segments cleanly without leading or double slashes.

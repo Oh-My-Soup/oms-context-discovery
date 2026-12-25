@@ -39,6 +39,18 @@ pub enum ContextDiscoveryError {
     #[error("unknown rule `{name}`")]
     UnknownRule { name: String },
 
+    /// A requested `/prompts:<name>` invocation named an unknown prompt template.
+    #[error("unknown prompt template `{name}`")]
+    UnknownPromptTemplate { name: String },
+
+    /// A prompt template argument or variable failed validation.
+    #[error("invalid prompt argument: {reason}")]
+    InvalidPromptArgument { reason: String },
+
+    /// Expanding a prompt template exceeded the configured output byte budget (`CS-37`).
+    #[error("prompt expansion for `{target}` exceeded max size of {max_bytes} bytes")]
+    ExpansionLimitExceeded { target: String, max_bytes: usize },
+
     /// A URI or import path attempted to escape its confined root or traverse a blocked symlink.
     #[error("path confinement violation for `{target}`: {reason}")]
     PathConfinementViolation { target: String, reason: String },
