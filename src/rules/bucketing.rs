@@ -12,6 +12,7 @@ use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    context::RestrictedPathMatcher,
     error::ContextDiscoveryError,
     frontmatter::prompt_source_contains_content,
     rules::{MAX_RULE_REGEX_BYTES, RULE_URI_SCHEME, Rule, RuleProvider, is_valid_rule_name},
@@ -214,9 +215,11 @@ pub fn format_domain_rules_section(domain_rules: &[Rule]) -> Option<String> {
 ///   fragments, NUL bytes, and whitespace
 /// - rules not present in `rules`
 /// - file-backed rules whose backing file has escaped its confined `root_dir` via symlink
+/// - file-backed rules whose backing file `restricted` matches (`R13`, `CS-48`)
 pub fn resolve_rule_uri(
     uri: &str,
     rules: &[Rule],
+    restricted: &RestrictedPathMatcher,
 ) -> Result<ResolvedRuleResource, ContextDiscoveryError> {
     let trimmed = uri.trim();
     let rule_name =
@@ -240,6 +243,17 @@ pub fn resolve_rule_uri(
         .ok_or_else(|| ContextDiscoveryError::UnknownRule {
             name: rule_name.to_owned(),
         })?;
+
+    let is_restricted = matched
+        .source_path
+        .as_deref()
+        .is_some_and(|path| restricted.is_restricted_path(path));
+    if is_restricted {
+        return Err(ContextDiscoveryError::PathConfinementViolation {
+            target: trimmed.to_owned(),
+            reason: "matches `restricted_paths`".to_owned(),
+        });
+    }
 
     if let (Some(source_path), Some(root_dir)) = (&matched.source_path, &matched.root_dir) {
         verify_rule_file_confined(trimmed, source_path, root_dir)?;

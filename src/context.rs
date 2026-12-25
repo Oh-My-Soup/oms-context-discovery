@@ -7,6 +7,7 @@
 //! subdirectory `AGENTS.md` files via [`oms_platform_fs_safe::walk_confined`].
 
 pub mod at_import;
+pub mod restricted_paths;
 
 use std::{
     cmp::Reverse,
@@ -18,9 +19,14 @@ use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig, walk_confined};
 use serde::{Deserialize, Serialize};
 
-pub use self::at_import::{
-    AtImportConfig, AtImportResult, AtImportWarning, DEFAULT_MAX_AT_IMPORT_DEPTH,
-    DEFAULT_MAX_AT_IMPORT_EXPANSIONS, DEFAULT_MAX_AT_IMPORT_TOTAL_BYTES, expand_at_imports,
+use self::at_import::{expand_unrestricted_at_imports, format_at_import_warning};
+pub use self::{
+    at_import::{
+        AtImportConfig, AtImportResult, AtImportWarning, DEFAULT_MAX_AT_IMPORT_DEPTH,
+        DEFAULT_MAX_AT_IMPORT_EXPANSIONS, DEFAULT_MAX_AT_IMPORT_TOTAL_BYTES, expand_at_imports,
+        expand_at_imports_with_restricted_paths,
+    },
+    restricted_paths::RestrictedPathMatcher,
 };
 use crate::{
     error::ContextDiscoveryError,
@@ -91,6 +97,9 @@ pub struct ContextDiscoveryConfig {
     pub max_file_bytes: usize,
     /// When `true`, omit any file named `AGENTS.md` (used for subagent sessions).
     pub exclude_agents_md: bool,
+    /// Workspace-relative, absolute, or `~`-prefixed paths whose files and `@import` targets
+    /// must be skipped unread with a warning (`R13`, `CS-48`).
+    pub restricted_paths: Vec<String>,
 }
 
 impl Default for ContextDiscoveryConfig {
@@ -104,6 +113,7 @@ impl Default for ContextDiscoveryConfig {
             nested_max_entries: DEFAULT_NESTED_AGENTS_MAX_ENTRIES,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             exclude_agents_md: false,
+            restricted_paths: Vec::new(),
         }
     }
 }
@@ -175,6 +185,7 @@ pub fn discover_project_context(
 
     let ancestors = ctx.project_ancestors();
     let workspace_root = ctx.workspace_root().to_path_buf();
+    let restricted = RestrictedPathMatcher::for_context(ctx, &config.restricted_paths);
 
     let mut raw_files = Vec::new();
     let mut seen_canonical = BTreeSet::new();
@@ -202,6 +213,7 @@ pub fn discover_project_context(
                     source_kind,
                     additive: false,
                     workspace_root: &workspace_root,
+                    restricted: &restricted,
                     config,
                 },
                 &mut seen_canonical,
@@ -220,6 +232,7 @@ pub fn discover_project_context(
                     source_kind: ContextSourceKind::ExtraContextFile,
                     additive: true,
                     workspace_root: &workspace_root,
+                    restricted: &restricted,
                     config,
                 },
                 &mut seen_canonical,
@@ -253,10 +266,11 @@ pub fn discover_project_context(
     let files = dedupe_contained_context_files(raw_files);
 
     let nested_agents_md = if config.scan_nested_agents_md && !config.exclude_agents_md {
-        discover_nested_agents_md(
+        discover_unrestricted_nested_agents_md(
             &ctx.cwd,
             config.nested_max_depth,
             config.nested_max_entries,
+            |rel_path| !restricted.is_restricted_path(&ctx.cwd.join(rel_path)),
             &mut warnings,
         )
     } else {
@@ -281,6 +295,7 @@ struct CandidateFileParams<'scope> {
     source_kind: ContextSourceKind,
     additive: bool,
     workspace_root: &'scope Path,
+    restricted: &'scope RestrictedPathMatcher,
     config: &'scope ContextDiscoveryConfig,
 }
 
@@ -291,6 +306,15 @@ fn load_candidate_file(
     warnings: &mut Vec<String>,
 ) -> Result<(), ContextDiscoveryError> {
     let full_path = params.ancestor_dir.join(params.rel_path);
+    if !params.restricted.is_empty() && params.restricted.is_restricted_path(&full_path) {
+        if std::fs::symlink_metadata(&full_path).is_ok() {
+            warnings.push(format!(
+                "skipping context file `{}`: matches `restricted_paths`",
+                full_path.display()
+            ));
+        }
+        return Ok(());
+    }
     match read_confined_utf8(
         params.safe_dir,
         params.rel_path,
@@ -321,17 +345,16 @@ fn load_candidate_file(
             }
 
             let expanded_content = if params.config.expand_at_imports {
-                let expanded = expand_at_imports(
+                let expanded = expand_unrestricted_at_imports(
                     &content,
                     &full_path,
                     params.workspace_root,
                     params.config.at_import_config,
+                    params.restricted,
                 )?;
-                for warning in expanded.warnings {
-                    warnings.push(format!(
-                        "@import warning in `{}`: {warning:?}",
-                        full_path.display()
-                    ));
+                let label = format!("in `{}`", full_path.display());
+                for warning in &expanded.warnings {
+                    warnings.push(format_at_import_warning(&label, warning));
                 }
                 expanded.content
             } else {
@@ -389,6 +412,18 @@ pub fn discover_nested_agents_md(
     max_entries: usize,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
+    discover_unrestricted_nested_agents_md(cwd, max_depth, max_entries, |_| true, warnings)
+}
+
+/// Like [`discover_nested_agents_md`], but only files that `is_allowed` accepts count towards
+/// [`MAX_NESTED_AGENTS_MD`].
+fn discover_unrestricted_nested_agents_md(
+    cwd: &Path,
+    max_depth: usize,
+    max_entries: usize,
+    is_allowed: impl Fn(&str) -> bool,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
     let safe_root = match SafeDir::open(cwd) {
         Ok(opened) => opened,
         Err(error) => {
@@ -433,7 +468,11 @@ pub fn discover_nested_agents_md(
         }
     }
 
-    nested.into_iter().take(MAX_NESTED_AGENTS_MD).collect()
+    nested
+        .into_iter()
+        .filter(|rel_path| is_allowed(rel_path))
+        .take(MAX_NESTED_AGENTS_MD)
+        .collect()
 }
 
 fn is_agents_md_filename(path: &Path) -> bool {

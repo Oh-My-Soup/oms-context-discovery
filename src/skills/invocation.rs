@@ -7,6 +7,7 @@ use oms_contracts::ContentDigest;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    context::RestrictedPathMatcher,
     error::ContextDiscoveryError,
     frontmatter::parse_frontmatter,
     skills::{
@@ -137,19 +138,20 @@ pub fn parse_skill_invocation(text: &str) -> Option<ParsedSkillInvocation> {
 }
 
 /// Expand a `/skill:<name>` invocation against `skills`, reading the skill's `SKILL.md` strictly
-/// through confined URI resolution (`resolve_skill_uri`).
+/// through confined URI resolution (`resolve_skill_uri`), which refuses what `restricted` matches.
 ///
 /// Returns `Ok(None)` when `text` does not contain a `/skill:<name>` invocation.
 pub fn expand_skill_invocation(
     text: &str,
     skills: &[Skill],
+    restricted: &RestrictedPathMatcher,
     max_bytes: usize,
 ) -> Result<Option<ExpandedSkillPrompt>, ContextDiscoveryError> {
     let Some(parsed) = parse_skill_invocation(text) else {
         return Ok(None);
     };
     let uri = format!("{SKILL_URI_SCHEME}{}", parsed.name);
-    let resolved = resolve_skill_uri(&uri, skills, max_bytes)?;
+    let resolved = resolve_skill_uri(&uri, skills, restricted, max_bytes)?;
     let body = parse_frontmatter(&resolved.content).body;
     let skill = skills
         .iter()

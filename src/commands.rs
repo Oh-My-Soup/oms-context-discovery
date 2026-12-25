@@ -23,6 +23,7 @@ pub use self::builtins::{
     REVIEW_COMMAND_MD,
 };
 use crate::{
+    context::RestrictedPathMatcher,
     frontmatter::{FrontmatterValue, parse_frontmatter},
     fs_utils::{
         DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryLevel,
@@ -133,6 +134,9 @@ pub struct SlashCommandDiscoveryConfig {
     pub max_file_bytes: usize,
     /// Maximum entries inspected per commands directory (`CS-37`).
     pub max_entries_per_dir: usize,
+    /// Workspace-relative, absolute, or `~`-prefixed paths whose commands must be skipped unread
+    /// with a warning (`R13`, `CS-48`).
+    pub restricted_paths: Vec<String>,
 }
 
 impl Default for SlashCommandDiscoveryConfig {
@@ -141,6 +145,7 @@ impl Default for SlashCommandDiscoveryConfig {
             sources: SlashCommandSource::all(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_entries_per_dir: DEFAULT_MAX_DIR_ENTRIES,
+            restricted_paths: Vec::new(),
         }
     }
 }
@@ -177,6 +182,7 @@ pub fn discover_slash_commands(
     config: &SlashCommandDiscoveryConfig,
 ) -> SlashCommandDiscoveryResult {
     let ancestors = ctx.project_ancestors();
+    let restricted = RestrictedPathMatcher::for_context(ctx, &config.restricted_paths);
     let mut commands = Vec::new();
     let mut seen_names = BTreeSet::new();
     let mut warnings = Vec::new();
@@ -189,6 +195,7 @@ pub fn discover_slash_commands(
                     rel_dir: ".oms/commands",
                     provider: SlashCommandProvider::Native,
                     level: DiscoveryLevel::Project,
+                    restricted: &restricted,
                     config,
                 },
                 &mut seen_names,
@@ -206,6 +213,7 @@ pub fn discover_slash_commands(
                     rel_dir: "commands",
                     provider: SlashCommandProvider::Native,
                     level: DiscoveryLevel::User,
+                    restricted: &restricted,
                     config,
                 },
                 &mut seen_names,
@@ -220,6 +228,7 @@ pub fn discover_slash_commands(
             scan_claude_markdown_commands(
                 &ancestor.dir,
                 ".claude/commands",
+                &restricted,
                 config,
                 &mut seen_names,
                 &mut commands,
@@ -237,6 +246,7 @@ pub fn discover_slash_commands(
                         rel_dir,
                         provider: SlashCommandProvider::Agents,
                         level: DiscoveryLevel::Project,
+                        restricted: &restricted,
                         config,
                     },
                     &mut seen_names,
@@ -256,6 +266,7 @@ pub fn discover_slash_commands(
                         rel_dir,
                         provider: SlashCommandProvider::Agents,
                         level: DiscoveryLevel::User,
+                        restricted: &restricted,
                         config,
                     },
                     &mut seen_names,
@@ -277,6 +288,7 @@ pub fn discover_slash_commands(
                     rel_dir: ".opencode/commands",
                     provider: SlashCommandProvider::Opencode,
                     level: DiscoveryLevel::Project,
+                    restricted: &restricted,
                     config,
                 },
                 &mut seen_names,
@@ -318,6 +330,7 @@ struct FlatCommandScanSpec<'scope> {
     rel_dir: &'scope str,
     provider: SlashCommandProvider,
     level: DiscoveryLevel,
+    restricted: &'scope RestrictedPathMatcher,
     config: &'scope SlashCommandDiscoveryConfig,
 }
 
@@ -381,6 +394,10 @@ fn scan_flat_markdown_commands(
 
         let entry_rel = join_rel_path(spec.rel_dir, &entry.name);
         let file_path = join_fs_rel(spec.anchor_dir, &entry_rel);
+        if spec.restricted.skips(&file_path, warnings) {
+            continue;
+        }
+
         match read_confined_utf8(&safe_anchor, &entry_rel, spec.config.max_file_bytes) {
             SafeTextRead::Missing => {}
             SafeTextRead::Blocked { reason } => {
@@ -416,6 +433,7 @@ fn scan_flat_markdown_commands(
 fn scan_claude_markdown_commands(
     anchor_dir: &Path,
     rel_dir: &str,
+    restricted: &RestrictedPathMatcher,
     config: &SlashCommandDiscoveryConfig,
     seen_names: &mut BTreeSet<String>,
     commands: &mut Vec<SlashCommand>,
@@ -517,6 +535,10 @@ fn scan_claude_markdown_commands(
         };
         let full_rel = join_rel_path(rel_dir, &entry_sub_rel);
         let file_path = join_fs_rel(anchor_dir, &full_rel);
+        if restricted.skips(&file_path, warnings) {
+            continue;
+        }
+
         match read_confined_utf8(&safe_anchor, &full_rel, config.max_file_bytes) {
             SafeTextRead::Loaded { content, truncated } => {
                 if truncated {

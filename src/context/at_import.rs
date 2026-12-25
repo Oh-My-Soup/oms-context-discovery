@@ -19,6 +19,7 @@ use oms_platform_fs_safe::{FsSafeError, SafeDir, WorkspaceBoundary, validate_rel
 use oms_platform_user::canonicalize;
 use serde::{Deserialize, Serialize};
 
+use super::restricted_paths::RestrictedPathMatcher;
 use crate::{error::ContextDiscoveryError, fs_utils::forward_slash_display};
 
 /// Default maximum recursive `@import` hop depth.
@@ -29,6 +30,10 @@ pub const DEFAULT_MAX_AT_IMPORT_EXPANSIONS: usize = 256;
 
 /// Default maximum total UTF-8 byte budget for an expanded document (`CS-37`).
 pub const DEFAULT_MAX_AT_IMPORT_TOTAL_BYTES: usize = 512 * 1024;
+
+/// Maximum number of imports per top-level document that may fail. A failed import still costs a
+/// file read, and every one of them adds a warning (`CS-37`).
+const MAX_FAILED_AT_IMPORTS: usize = 256;
 
 /// Configuration bounds for [`expand_at_imports`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,11 +64,13 @@ pub enum AtImportWarning {
     OutsideWorkspace { token: String },
     /// Import target was blocked by symlink/confinement protection.
     SymlinkOrConfinementBlocked { token: String, reason: String },
+    /// Import target matched user-configured `restricted_paths` and was skipped unread (`R13`, `CS-48`).
+    RestrictedPath { token: String, rel_path: String },
     /// Import target pointed back to an ancestor currently on the active import chain.
     CycleDetected { token: String, rel_path: String },
     /// Import encountered at or beyond [`AtImportConfig::max_depth`].
     MaxDepthReached { token: String, max_depth: usize },
-    /// Total expansion count budget exhausted.
+    /// Total expansion count budget exhausted, or too many imports of the document failed.
     ExpansionLimitExceeded {
         token: String,
         max_expansions: usize,
@@ -98,6 +105,31 @@ pub fn expand_at_imports(
     workspace_root: &Path,
     config: AtImportConfig,
 ) -> Result<AtImportResult, ContextDiscoveryError> {
+    expand_at_imports_with_restricted_paths(content, source_file, workspace_root, config, &[])
+}
+
+/// Expand recursive `@path/to/file` references in `content` for `source_file`, strictly confined
+/// within `workspace_root`, skipping unread any direct or transitive target matching
+/// `restricted_paths` (`R13`, `CS-48`).
+pub fn expand_at_imports_with_restricted_paths(
+    content: &str,
+    source_file: &Path,
+    workspace_root: &Path,
+    config: AtImportConfig,
+    restricted_paths: &[String],
+) -> Result<AtImportResult, ContextDiscoveryError> {
+    let restricted = RestrictedPathMatcher::new(workspace_root, restricted_paths);
+    expand_unrestricted_at_imports(content, source_file, workspace_root, config, &restricted)
+}
+
+/// Like [`expand_at_imports_with_restricted_paths`] with a matcher that exists already.
+pub(crate) fn expand_unrestricted_at_imports(
+    content: &str,
+    source_file: &Path,
+    workspace_root: &Path,
+    config: AtImportConfig,
+    restricted: &RestrictedPathMatcher,
+) -> Result<AtImportResult, ContextDiscoveryError> {
     let canonical_root =
         canonicalize(workspace_root).map_err(|source| ContextDiscoveryError::InvalidDirectory {
             path: workspace_root.to_path_buf(),
@@ -106,10 +138,12 @@ pub fn expand_at_imports(
     let safe_root = SafeDir::open(&canonical_root)?;
     let boundary = WorkspaceBoundary::new(&canonical_root)?;
 
-    let source_rel = resolve_initial_rel_path(source_file, &canonical_root, &boundary);
+    let source_rel =
+        resolve_initial_rel_path(source_file, workspace_root, &canonical_root, &boundary);
     let mut state = ExpansionState {
         safe_root: &safe_root,
         boundary: &boundary,
+        restricted,
         config,
         expansions: 0,
         used_bytes: content.len(),
@@ -126,9 +160,19 @@ pub fn expand_at_imports(
     })
 }
 
+pub(crate) fn format_at_import_warning(source_label: &str, warning: &AtImportWarning) -> String {
+    match warning {
+        AtImportWarning::RestrictedPath { token, rel_path } => format!(
+            "{source_label} @import `{token}` (`{rel_path}`) skipped: matches `restricted_paths`"
+        ),
+        other => format!("{source_label} @import warning: {other:?}"),
+    }
+}
+
 struct ExpansionState<'scope> {
     safe_root: &'scope SafeDir,
     boundary: &'scope WorkspaceBoundary,
+    restricted: &'scope RestrictedPathMatcher,
     config: AtImportConfig,
     expansions: usize,
     used_bytes: usize,
@@ -137,11 +181,15 @@ struct ExpansionState<'scope> {
 
 fn resolve_initial_rel_path(
     source_file: &Path,
+    workspace_root: &Path,
     canonical_root: &Path,
     boundary: &WorkspaceBoundary,
 ) -> String {
     let candidate = canonicalize(source_file).unwrap_or_else(|_| source_file.to_path_buf());
     if let Ok(rel) = candidate.strip_prefix(canonical_root) {
+        return forward_slash_display(rel);
+    }
+    if let Ok(rel) = source_file.strip_prefix(workspace_root) {
         return forward_slash_display(rel);
     }
     if let Ok(rel) = boundary.relative_without_io(&candidate) {
@@ -258,6 +306,12 @@ fn resolve_and_expand(
     active_chain: &mut Vec<String>,
     state: &mut ExpansionState<'_>,
 ) -> Option<String> {
+    // Every failed import adds exactly one warning, so their number counts the failures.
+    let failures = state.warnings.len();
+    if failures > MAX_FAILED_AT_IMPORTS {
+        return None;
+    }
+
     let current_depth = active_chain.len().saturating_sub(1);
     if current_depth >= state.config.max_depth {
         state.warnings.push(AtImportWarning::MaxDepthReached {
@@ -267,7 +321,7 @@ fn resolve_and_expand(
         return None;
     }
 
-    if state.expansions >= state.config.max_expansions {
+    if state.expansions >= state.config.max_expansions || failures == MAX_FAILED_AT_IMPORTS {
         state
             .warnings
             .push(AtImportWarning::ExpansionLimitExceeded {
@@ -299,6 +353,14 @@ fn resolve_and_expand(
             return None;
         }
     };
+
+    if state.restricted.is_restricted_relative(&rel_path) {
+        state.warnings.push(AtImportWarning::RestrictedPath {
+            token: found.raw_token.clone(),
+            rel_path,
+        });
+        return None;
+    }
 
     if active_chain.iter().any(|existing| existing == &rel_path) {
         state.warnings.push(AtImportWarning::CycleDetected {
