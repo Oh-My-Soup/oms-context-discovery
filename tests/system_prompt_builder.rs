@@ -7,9 +7,10 @@ use std::fs;
 use oms_context_discovery::{
     CgroupLimits, CliPromptOverrides, ContextDiscoveryError, DEFAULT_TITLE_SYSTEM_PROMPT,
     DiscoveryContext, DiscoveryContextOptions, DiscoveryLevel, EnvironmentFacts,
-    ModelPromptOverride, OverrideContent, PersonalityPreset, SystemPromptBuilder,
-    SystemPromptOverrideSource, SystemPromptPlacement, WorkspaceTreeConfig, build_workspace_tree,
-    compose_append_prompt, discover_title_system_prompt, format_bytes, format_millicores,
+    ModelPromptOverride, OverrideContent, PersonalityPreset, RuleDiscoveryConfig,
+    SkillDiscoveryConfig, SystemPromptBuilder, SystemPromptOverrideSource, SystemPromptPlacement,
+    WorkspaceTreeConfig, build_workspace_tree, compose_append_prompt, discover_rules,
+    discover_skills, discover_title_system_prompt, format_bytes, format_millicores,
     format_unix_secs_utc, parse_linux_meminfo_total_bytes, read_cgroup_limits_from_root,
 };
 use oms_contracts::{MessageRole, ModelRole, TurnId};
@@ -783,7 +784,8 @@ fn system_prompt_builder_filters_restricted_imports_in_system_append_and_agents_
         built
             .warnings
             .iter()
-            .any(|warning| warning.contains("SYSTEM.md") && warning.contains("restricted_paths")),
+            .any(|warning| warning.starts_with("SYSTEM.md @import ")
+                && warning.contains("restricted_paths")),
         "expected SYSTEM.md restricted_paths warning, got: {:?}",
         built.warnings
     );
@@ -862,4 +864,184 @@ fn system_prompt_builder_filters_restricted_imports_in_system_append_and_agents_
         "expected warning when .oms overrides are restricted: {:?}",
         built_restricted_dot_oms.warnings
     );
+}
+
+#[test]
+fn workspace_tree_leaves_out_restricted_entries() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let app = sandbox.path().join("repo/app");
+    fs::create_dir_all(sandbox.path().join("repo/.git")).expect("create .git");
+    write_file(&app.join("Secrets/customer-list.md"), "x");
+    write_file(&app.join("src/visible.rs"), "x");
+
+    // The entry is relative to the repository, the tree starts at the folder below it.
+    let ctx = DiscoveryContext::with_options(&app, isolated_options(&sandbox)).expect("ctx");
+    let built = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_restricted_paths(vec!["app/secrets".to_owned()])
+        .with_include_workspace_tree(true)
+        .build()
+        .expect("build");
+    let dynamic = built.dynamic_project_context.expect("dynamic");
+    assert!(dynamic.contains("visible.rs"), "{dynamic}");
+    assert!(!dynamic.contains("Secrets"), "{dynamic}");
+    assert!(!dynamic.contains("customer-list"), "{dynamic}");
+}
+
+#[test]
+fn explicit_override_files_obey_restricted_paths() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    write_file(&repo.join("secrets/prompt.md"), "SECRET_PROMPT");
+    write_file(&repo.join("docs/prompt.md"), "PUBLIC_PROMPT");
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let builder = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_restricted_paths(vec!["secrets".to_owned()]);
+    let build_with = |cli_overrides: CliPromptOverrides| {
+        builder.clone().with_cli_overrides(cli_overrides).build()
+    };
+
+    for path in [
+        repo.join("secrets/prompt.md"),
+        repo.join("docs/../secrets/prompt.md"),
+    ] {
+        let file = Some(OverrideContent::LiteralFile(path.clone()));
+        for cli_overrides in [
+            CliPromptOverrides {
+                system_prompt: file.clone(),
+                ..CliPromptOverrides::default()
+            },
+            CliPromptOverrides {
+                system_prompt_template: file.clone(),
+                ..CliPromptOverrides::default()
+            },
+            CliPromptOverrides {
+                append_system_prompt: file.clone(),
+                ..CliPromptOverrides::default()
+            },
+        ] {
+            let result = build_with(cli_overrides);
+            assert!(
+                matches!(
+                    result,
+                    Err(ContextDiscoveryError::PathConfinementViolation { .. })
+                ),
+                "{}: {result:?}",
+                path.display()
+            );
+        }
+
+        let built = builder
+            .clone()
+            .with_model("some-model")
+            .with_model_overrides(vec![ModelPromptOverride {
+                model_pattern: "some-model".to_owned(),
+                content: OverrideContent::LiteralFile(path),
+            }])
+            .build()
+            .expect("a model override is optional");
+        assert_eq!(
+            built.override_source,
+            SystemPromptOverrideSource::BundledDefault
+        );
+        assert!(!built.static_prefix.contains("SECRET_PROMPT"));
+    }
+
+    let allowed = build_with(CliPromptOverrides {
+        system_prompt: Some(OverrideContent::LiteralFile(
+            repo.join("secrets/../docs/prompt.md"),
+        )),
+        ..CliPromptOverrides::default()
+    })
+    .expect("build with an allowed file");
+    assert!(allowed.static_prefix.contains("PUBLIC_PROMPT"));
+}
+
+#[test]
+fn user_level_prompt_files_skills_and_rules_obey_restricted_paths() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let options = isolated_options(&sandbox);
+    let agent_dir = options.agent_dir.clone().expect("agent dir");
+    write_file(
+        &agent_dir.join("SYSTEM_TEMPLATE.md"),
+        "USER_SECRET system {{personality}} {{skills}} {{generic_rules}} {{domain_rules}}",
+    );
+    write_file(&agent_dir.join("APPEND_SYSTEM.md"), "USER_SECRET append");
+    write_file(&agent_dir.join("PERSONALITY.md"), "USER_SECRET personality");
+    write_file(
+        &repo.join(".oms/skills/hidden/SKILL.md"),
+        "---\nname: hidden\ndescription: PROJECT_SECRET skill\n---\nBody.\n",
+    );
+    write_file(
+        &repo.join(".oms/rules/hidden.md"),
+        "---\nalwaysApply: true\n---\nPROJECT_SECRET rule\n",
+    );
+
+    let ctx = DiscoveryContext::with_options(&repo, options).expect("ctx");
+    let skills = discover_skills(&ctx, &SkillDiscoveryConfig::default()).skills;
+    let rules = discover_rules(&ctx, &RuleDiscoveryConfig::default()).rules;
+    let build_with = |restricted_paths: Vec<String>| {
+        SystemPromptBuilder::new(ctx.clone())
+            .with_environment_facts(fixed_env())
+            .with_skills(skills.clone())
+            .with_generic_rules(rules.clone())
+            .with_domain_rules(rules.clone())
+            .with_restricted_paths(restricted_paths)
+            .build()
+            .expect("build")
+            .blocks
+            .join("\n")
+    };
+
+    let open = build_with(Vec::new());
+    for expected in [
+        "USER_SECRET system",
+        "USER_SECRET append",
+        "USER_SECRET personality",
+        "PROJECT_SECRET skill",
+        "PROJECT_SECRET rule",
+    ] {
+        assert!(open.contains(expected), "missing `{expected}` in {open}");
+    }
+
+    let closed = build_with(vec![
+        agent_dir.to_string_lossy().into_owned(),
+        ".oms".to_owned(),
+    ]);
+    assert!(!closed.contains("USER_SECRET"), "{closed}");
+    assert!(!closed.contains("PROJECT_SECRET"), "{closed}");
+}
+
+#[test]
+fn additional_roots_inside_the_workspace_obey_its_restricted_paths() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    let secrets = repo.join("secrets");
+    let nested = repo.join("nested");
+    for root in [&repo, &secrets, &nested] {
+        fs::create_dir_all(root.join(".git")).expect("create .git");
+    }
+    write_file(&secrets.join("AGENTS.md"), "RESTRICTED_ROOT");
+    write_file(&nested.join("private/key.md"), "RESTRICTED_IMPORT");
+    write_file(
+        &nested.join("AGENTS.md"),
+        "NESTED_GUIDANCE\n@private/key.md\n",
+    );
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let built = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_restricted_paths(vec!["secrets".to_owned(), "nested/private".to_owned()])
+        .with_additional_workspace_roots(vec![secrets, nested])
+        .build()
+        .expect("build");
+    let dynamic = built.dynamic_project_context.expect("dynamic");
+    assert!(dynamic.contains("NESTED_GUIDANCE"), "{dynamic}");
+    assert!(!dynamic.contains("RESTRICTED"), "{dynamic}");
+    assert!(!dynamic.contains("repo/secrets"), "{dynamic}");
 }

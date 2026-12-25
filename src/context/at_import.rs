@@ -31,6 +31,10 @@ pub const DEFAULT_MAX_AT_IMPORT_EXPANSIONS: usize = 256;
 /// Default maximum total UTF-8 byte budget for an expanded document (`CS-37`).
 pub const DEFAULT_MAX_AT_IMPORT_TOTAL_BYTES: usize = 512 * 1024;
 
+/// Maximum number of imports per top-level document that may fail. A failed import still costs a
+/// file read, and every one of them adds a warning (`CS-37`).
+const MAX_FAILED_AT_IMPORTS: usize = 256;
+
 /// Configuration bounds for [`expand_at_imports`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtImportConfig {
@@ -66,7 +70,7 @@ pub enum AtImportWarning {
     CycleDetected { token: String, rel_path: String },
     /// Import encountered at or beyond [`AtImportConfig::max_depth`].
     MaxDepthReached { token: String, max_depth: usize },
-    /// Total expansion count budget exhausted.
+    /// Total expansion count budget exhausted, or too many imports of the document failed.
     ExpansionLimitExceeded {
         token: String,
         max_expansions: usize,
@@ -291,6 +295,12 @@ fn resolve_and_expand(
     active_chain: &mut Vec<String>,
     state: &mut ExpansionState<'_>,
 ) -> Option<String> {
+    // Every failed import adds exactly one warning, so their number counts the failures.
+    let failures = state.warnings.len();
+    if failures > MAX_FAILED_AT_IMPORTS {
+        return None;
+    }
+
     let current_depth = active_chain.len().saturating_sub(1);
     if current_depth >= state.config.max_depth {
         state.warnings.push(AtImportWarning::MaxDepthReached {
@@ -300,7 +310,7 @@ fn resolve_and_expand(
         return None;
     }
 
-    if state.expansions >= state.config.max_expansions {
+    if state.expansions >= state.config.max_expansions || failures == MAX_FAILED_AT_IMPORTS {
         state
             .warnings
             .push(AtImportWarning::ExpansionLimitExceeded {

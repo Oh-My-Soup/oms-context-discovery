@@ -2,7 +2,7 @@
 //! `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, `TITLE_SYSTEM.md`, CLI overrides, and
 //! longest-substring per-model overrides) (`[P0-13]`).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::WorkspaceBoundary;
@@ -127,6 +127,8 @@ pub(super) enum Block0Kind {
 pub(super) struct OverrideImportPolicy<'scope> {
     pub(super) at_import_config: AtImportConfig,
     pub(super) restricted_paths: &'scope [String],
+    /// Matcher built from [`Self::restricted_paths`] for the workspace root.
+    pub(super) restricted: &'scope RestrictedPathMatcher,
 }
 
 /// Discover `SYSTEM.md` or `SYSTEM_TEMPLATE.md` across project and user config directories.
@@ -149,8 +151,7 @@ pub fn discover_system_prompt_override(
 }
 
 /// Discover `SYSTEM.md` or `SYSTEM_TEMPLATE.md` across project and user config directories,
-/// skipping unread any project override or `@import` target matching `restricted_paths` (`R13`,
-/// `CS-48`).
+/// skipping unread any override or `@import` target matching `restricted_paths` (`R13`, `CS-48`).
 pub fn discover_system_prompt_override_with_restricted_paths(
     ctx: &DiscoveryContext,
     max_file_bytes: usize,
@@ -172,9 +173,11 @@ pub fn discover_system_prompt_override_with_restricted_paths(
         })
         .collect();
 
+    let restricted = RestrictedPathMatcher::new(workspace_root, restricted_paths);
     let import_policy = OverrideImportPolicy {
         at_import_config,
         restricted_paths,
+        restricted: &restricted,
     };
 
     if let Some(found) = probe_system_override_dirs(
@@ -202,10 +205,7 @@ pub fn discover_system_prompt_override_with_restricted_paths(
         DiscoveryLevel::User,
         None,
         max_file_bytes,
-        OverrideImportPolicy {
-            at_import_config,
-            restricted_paths: &[],
-        },
+        import_policy,
         warnings,
     )
 }
@@ -226,7 +226,7 @@ pub fn discover_append_system_prompt(
     )
 }
 
-/// Discover `APPEND_SYSTEM.md`, skipping unread any project override or `@import` target matching
+/// Discover `APPEND_SYSTEM.md`, skipping unread any override or `@import` target matching
 /// `restricted_paths` (`R13`, `CS-48`).
 pub fn discover_append_system_prompt_with_restricted_paths(
     ctx: &DiscoveryContext,
@@ -241,18 +241,8 @@ pub fn discover_append_system_prompt_with_restricted_paths(
 
     for ancestor in &ancestors {
         for dot_dir in [".oms", ".agents", ".agent"] {
-            let candidate_rel = join_rel_path(dot_dir, "APPEND_SYSTEM.md");
-            let candidate_path = join_fs_rel(&ancestor.dir, &candidate_rel);
-            if !restricted.is_empty() && restricted.is_restricted_path(&candidate_path) {
-                if std::fs::symlink_metadata(&candidate_path).is_ok() {
-                    warnings.push(format!(
-                        "skipping override file `{}`: matches `restricted_paths`",
-                        candidate_path.display()
-                    ));
-                }
-                continue;
-            }
-            if let Some((path, raw)) = read_non_empty_override(
+            if let Some((path, raw)) = read_unrestricted_override(
+                &restricted,
                 &ancestor.dir,
                 dot_dir,
                 "APPEND_SYSTEM.md",
@@ -275,11 +265,14 @@ pub fn discover_append_system_prompt_with_restricted_paths(
     }
 
     if let Some(ref agent_dir) = ctx.agent_dir {
-        if let Some((path, raw)) =
-            read_non_empty_override(agent_dir, "", "APPEND_SYSTEM.md", max_file_bytes, warnings)
-        {
-            return Ok(Some((path, raw)));
-        }
+        return Ok(read_unrestricted_override(
+            &restricted,
+            agent_dir,
+            "",
+            "APPEND_SYSTEM.md",
+            max_file_bytes,
+            warnings,
+        ));
     }
 
     Ok(None)
@@ -404,7 +397,12 @@ pub(super) fn resolve_append_prompt(
                 Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
             }
             OverrideContent::LiteralFile(path) | OverrideContent::TemplateFile(path) => {
-                let raw = read_explicit_override_file(path, max_file_bytes, "cli_append")?;
+                let raw = read_explicit_override_file(
+                    path,
+                    max_file_bytes,
+                    "cli_append",
+                    import_policy.restricted,
+                )?;
                 // Canonicalize `path` before checking workspace containment so non-canonical OS
                 // paths (macOS `/var` vs `/private/var`, Windows 8.3 short paths) match the
                 // canonical `ctx.workspace_root()` cleanly (CS-45, CS-48).
@@ -457,7 +455,12 @@ pub(super) fn resolve_block0_override(
         let text = match cli_literal {
             OverrideContent::Literal(raw) | OverrideContent::Template(raw) => raw.clone(),
             OverrideContent::LiteralFile(path) | OverrideContent::TemplateFile(path) => {
-                read_explicit_override_file(path, max_file_bytes, "cli_system_prompt")?
+                read_explicit_override_file(
+                    path,
+                    max_file_bytes,
+                    "cli_system_prompt",
+                    import_policy.restricted,
+                )?
             }
         };
         return Ok((
@@ -470,7 +473,12 @@ pub(super) fn resolve_block0_override(
         let text = match cli_template {
             OverrideContent::Template(raw) | OverrideContent::Literal(raw) => raw.clone(),
             OverrideContent::TemplateFile(path) | OverrideContent::LiteralFile(path) => {
-                read_explicit_override_file(path, max_file_bytes, "cli_system_prompt_template")?
+                read_explicit_override_file(
+                    path,
+                    max_file_bytes,
+                    "cli_system_prompt_template",
+                    import_policy.restricted,
+                )?
             }
         };
         if text.trim().is_empty() {
@@ -518,12 +526,20 @@ pub(super) fn resolve_block0_override(
             OverrideContent::Template(text) => {
                 (!text.trim().is_empty()).then(|| (true, text.clone()))
             }
-            OverrideContent::LiteralFile(path) => {
-                read_optional_model_override_file(path, false, max_file_bytes, warnings)
-            }
-            OverrideContent::TemplateFile(path) => {
-                read_optional_model_override_file(path, true, max_file_bytes, warnings)
-            }
+            OverrideContent::LiteralFile(path) => read_optional_model_override_file(
+                path,
+                false,
+                max_file_bytes,
+                import_policy.restricted,
+                warnings,
+            ),
+            OverrideContent::TemplateFile(path) => read_optional_model_override_file(
+                path,
+                true,
+                max_file_bytes,
+                import_policy.restricted,
+                warnings,
+            ),
         };
 
         if let Some((is_template, text)) = loaded {
@@ -551,9 +567,10 @@ fn read_optional_model_override_file(
     path: &Path,
     is_template: bool,
     max_file_bytes: usize,
+    restricted: &RestrictedPathMatcher,
     warnings: &mut Vec<String>,
 ) -> Option<(bool, String)> {
-    match read_explicit_override_file(path, max_file_bytes, "model_override") {
+    match read_explicit_override_file(path, max_file_bytes, "model_override", restricted) {
         Ok(text) if !text.trim().is_empty() => Some((is_template, text)),
         Ok(_) => {
             warnings.push(format!(
@@ -580,25 +597,15 @@ fn probe_system_override_dirs(
     import_policy: OverrideImportPolicy<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<DiscoveredSystemOverride>, ContextDiscoveryError> {
-    let restricted =
-        workspace_root.map(|root| RestrictedPathMatcher::new(root, import_policy.restricted_paths));
-
     for (anchor_dir, rel_dir) in dirs {
-        if let Some(ref matcher) = restricted {
-            let candidate_path = join_fs_rel(anchor_dir, &join_rel_path(rel_dir, "SYSTEM.md"));
-            if !matcher.is_empty() && matcher.is_restricted_path(&candidate_path) {
-                if std::fs::symlink_metadata(&candidate_path).is_ok() {
-                    warnings.push(format!(
-                        "skipping override file `{}`: matches `restricted_paths`",
-                        candidate_path.display()
-                    ));
-                }
-                continue;
-            }
-        }
-        if let Some((path, raw)) =
-            read_non_empty_override(anchor_dir, rel_dir, "SYSTEM.md", max_file_bytes, warnings)
-        {
+        if let Some((path, raw)) = read_unrestricted_override(
+            import_policy.restricted,
+            anchor_dir,
+            rel_dir,
+            "SYSTEM.md",
+            max_file_bytes,
+            warnings,
+        ) {
             let content = if let Some(root) = workspace_root {
                 let expanded = expand_at_imports_with_restricted_paths(
                     &raw,
@@ -624,20 +631,8 @@ fn probe_system_override_dirs(
     }
 
     for (anchor_dir, rel_dir) in dirs {
-        if let Some(ref matcher) = restricted {
-            let candidate_path =
-                join_fs_rel(anchor_dir, &join_rel_path(rel_dir, "SYSTEM_TEMPLATE.md"));
-            if !matcher.is_empty() && matcher.is_restricted_path(&candidate_path) {
-                if std::fs::symlink_metadata(&candidate_path).is_ok() {
-                    warnings.push(format!(
-                        "skipping override file `{}`: matches `restricted_paths`",
-                        candidate_path.display()
-                    ));
-                }
-                continue;
-            }
-        }
-        if let Some((path, raw)) = read_non_empty_override(
+        if let Some((path, raw)) = read_unrestricted_override(
+            import_policy.restricted,
             anchor_dir,
             rel_dir,
             "SYSTEM_TEMPLATE.md",
@@ -654,6 +649,29 @@ fn probe_system_override_dirs(
     }
 
     Ok(None)
+}
+
+/// Like [`read_non_empty_override`], but skips a file that `restricted` matches with a warning.
+fn read_unrestricted_override(
+    restricted: &RestrictedPathMatcher,
+    anchor_dir: &Path,
+    rel_dir: &str,
+    file_name: &str,
+    max_file_bytes: usize,
+    warnings: &mut Vec<String>,
+) -> Option<(PathBuf, String)> {
+    let candidate = join_fs_rel(anchor_dir, &join_rel_path(rel_dir, file_name));
+    if !restricted.is_restricted_path(&candidate) {
+        return read_non_empty_override(anchor_dir, rel_dir, file_name, max_file_bytes, warnings);
+    }
+
+    if std::fs::symlink_metadata(&candidate).is_ok() {
+        warnings.push(format!(
+            "skipping override file `{}`: matches `restricted_paths`",
+            candidate.display()
+        ));
+    }
+    None
 }
 
 fn read_non_empty_override(
@@ -698,7 +716,15 @@ fn read_explicit_override_file(
     path: &Path,
     max_file_bytes: usize,
     label: &str,
+    restricted: &RestrictedPathMatcher,
 ) -> Result<String, ContextDiscoveryError> {
+    if is_restricted_override_file(path, restricted) {
+        return Err(ContextDiscoveryError::PathConfinementViolation {
+            target: path.display().to_string(),
+            reason: "matches `restricted_paths`".to_owned(),
+        });
+    }
+
     let parent = path
         .parent()
         .ok_or_else(|| ContextDiscoveryError::InvalidTemplate {
@@ -722,4 +748,23 @@ fn read_explicit_override_file(
             reason,
         }),
     }
+}
+
+/// Whether `restricted` matches an override path from the command line or the config. Such a path
+/// is relative to the process and can contain `..`, which the matcher does not resolve.
+fn is_restricted_override_file(path: &Path, restricted: &RestrictedPathMatcher) -> bool {
+    if restricted.is_empty() {
+        return false;
+    }
+    let Ok(absolute) = std::path::absolute(path) else {
+        return true;
+    };
+
+    let has_parent = absolute
+        .components()
+        .any(|component| component == Component::ParentDir);
+    if !has_parent {
+        return restricted.is_restricted_path(&absolute);
+    }
+    canonicalize(&absolute).map_or(true, |real| restricted.is_restricted_path(&real))
 }

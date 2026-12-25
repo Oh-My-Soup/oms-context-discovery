@@ -10,10 +10,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig, WalkEntry, walk_confined};
+use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig, WalkEntry, WalkReport, walk_confined};
 use serde::{Deserialize, Serialize};
 
-use crate::{error::ContextDiscoveryError, prompt::environment::format_bytes};
+use crate::{
+    context::RestrictedPathMatcher,
+    error::ContextDiscoveryError,
+    fs_utils::{DiscoveryContext, forward_slash_display, join_rel_path},
+    prompt::environment::format_bytes,
+};
 
 /// Default tree traversal depth beneath root (`3`).
 pub const DEFAULT_TREE_MAX_DEPTH: usize = 3;
@@ -69,6 +74,46 @@ pub fn build_workspace_tree(
     root: &Path,
     config: WorkspaceTreeConfig,
 ) -> Result<WorkspaceTreeSummary, ContextDiscoveryError> {
+    let report = walk_tree(root, config)?;
+    Ok(assemble_tree(
+        root,
+        &report.entries,
+        report.truncated,
+        config,
+    ))
+}
+
+/// Like [`build_workspace_tree`] for the working directory of `ctx`, without the entries that
+/// `restricted` matches.
+pub(super) fn build_unrestricted_workspace_tree(
+    ctx: &DiscoveryContext,
+    config: WorkspaceTreeConfig,
+    restricted: &RestrictedPathMatcher,
+) -> Result<WorkspaceTreeSummary, ContextDiscoveryError> {
+    let mut report = walk_tree(&ctx.cwd, config)?;
+    // The walk follows no links and both folders are canonical, so comparing the text is enough
+    // and saves resolving every entry on disk.
+    let cwd_in_workspace = ctx
+        .cwd
+        .strip_prefix(ctx.workspace_root())
+        .map(forward_slash_display);
+    report.entries.retain(|entry| {
+        cwd_in_workspace.as_ref().is_ok_and(|cwd| {
+            !restricted.is_restricted_relative(&join_rel_path(cwd, &entry.rel_path))
+        })
+    });
+    Ok(assemble_tree(
+        &ctx.cwd,
+        &report.entries,
+        report.truncated,
+        config,
+    ))
+}
+
+fn walk_tree(
+    root: &Path,
+    config: WorkspaceTreeConfig,
+) -> Result<WalkReport, ContextDiscoveryError> {
     let safe_root = SafeDir::open(root)?;
     let walk_config = WalkConfig {
         max_depth: config.max_depth,
@@ -78,13 +123,7 @@ pub fn build_workspace_tree(
         exclude_patterns: Vec::new(),
         respect_gitignore_names: true,
     };
-    let report = walk_confined(&safe_root, &walk_config)?;
-    Ok(assemble_tree(
-        root,
-        &report.entries,
-        report.truncated,
-        config,
-    ))
+    Ok(walk_confined(&safe_root, &walk_config)?)
 }
 
 #[derive(Debug, Clone)]
