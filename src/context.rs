@@ -19,7 +19,7 @@ use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{EntryKind, SafeDir, WalkConfig, walk_confined};
 use serde::{Deserialize, Serialize};
 
-use self::at_import::format_at_import_warning;
+use self::at_import::{expand_unrestricted_at_imports, format_at_import_warning};
 pub use self::{
     at_import::{
         AtImportConfig, AtImportResult, AtImportWarning, DEFAULT_MAX_AT_IMPORT_DEPTH,
@@ -185,7 +185,7 @@ pub fn discover_project_context(
 
     let ancestors = ctx.project_ancestors();
     let workspace_root = ctx.workspace_root().to_path_buf();
-    let restricted = RestrictedPathMatcher::new(&workspace_root, &config.restricted_paths);
+    let restricted = RestrictedPathMatcher::for_context(ctx, &config.restricted_paths);
 
     let mut raw_files = Vec::new();
     let mut seen_canonical = BTreeSet::new();
@@ -266,16 +266,13 @@ pub fn discover_project_context(
     let files = dedupe_contained_context_files(raw_files);
 
     let nested_agents_md = if config.scan_nested_agents_md && !config.exclude_agents_md {
-        let mut discovered = discover_nested_agents_md(
+        discover_unrestricted_nested_agents_md(
             &ctx.cwd,
             config.nested_max_depth,
             config.nested_max_entries,
+            |rel_path| !restricted.is_restricted_path(&ctx.cwd.join(rel_path)),
             &mut warnings,
-        );
-        if !restricted.is_empty() {
-            discovered.retain(|rel| !restricted.is_restricted_path(&ctx.cwd.join(rel)));
-        }
-        discovered
+        )
     } else {
         Vec::new()
     };
@@ -348,12 +345,12 @@ fn load_candidate_file(
             }
 
             let expanded_content = if params.config.expand_at_imports {
-                let expanded = expand_at_imports_with_restricted_paths(
+                let expanded = expand_unrestricted_at_imports(
                     &content,
                     &full_path,
                     params.workspace_root,
                     params.config.at_import_config,
-                    &params.config.restricted_paths,
+                    params.restricted,
                 )?;
                 let label = format!("in `{}`", full_path.display());
                 for warning in &expanded.warnings {
@@ -415,6 +412,18 @@ pub fn discover_nested_agents_md(
     max_entries: usize,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
+    discover_unrestricted_nested_agents_md(cwd, max_depth, max_entries, |_| true, warnings)
+}
+
+/// Like [`discover_nested_agents_md`], but only files that `is_allowed` accepts count towards
+/// [`MAX_NESTED_AGENTS_MD`].
+fn discover_unrestricted_nested_agents_md(
+    cwd: &Path,
+    max_depth: usize,
+    max_entries: usize,
+    is_allowed: impl Fn(&str) -> bool,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
     let safe_root = match SafeDir::open(cwd) {
         Ok(opened) => opened,
         Err(error) => {
@@ -459,7 +468,11 @@ pub fn discover_nested_agents_md(
         }
     }
 
-    nested.into_iter().take(MAX_NESTED_AGENTS_MD).collect()
+    nested
+        .into_iter()
+        .filter(|rel_path| is_allowed(rel_path))
+        .take(MAX_NESTED_AGENTS_MD)
+        .collect()
 }
 
 fn is_agents_md_filename(path: &Path) -> bool {

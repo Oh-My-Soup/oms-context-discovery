@@ -15,6 +15,7 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    context::RestrictedPathMatcher,
     error::ContextDiscoveryError,
     fs_utils::{DEFAULT_MAX_FILE_BYTES, join_fs_rel, join_rel_path},
     skills::Skill,
@@ -52,9 +53,11 @@ pub struct ResolvedSkillResource {
 /// - unknown skill names
 /// - `..` / `.` traversal segments (raw or percent-encoded)
 /// - any symlink inside the skill root or escaping `contain_root`
+/// - files that `restricted` matches, also inside a skill that is not restricted (`R13`, `CS-48`)
 pub fn resolve_skill_uri(
     uri: &str,
     skills: &[Skill],
+    restricted: &RestrictedPathMatcher,
     max_bytes: usize,
 ) -> Result<ResolvedSkillResource, ContextDiscoveryError> {
     let trimmed = uri.trim();
@@ -96,6 +99,13 @@ pub fn resolve_skill_uri(
         })?;
         rel_path
     };
+
+    if restricted.is_restricted_path(&join_fs_rel(&skill.base_dir, &target_rel)) {
+        return Err(ContextDiscoveryError::PathConfinementViolation {
+            target: trimmed.to_owned(),
+            reason: "matches `restricted_paths`".to_owned(),
+        });
+    }
 
     let effective_limit = if max_bytes == 0 {
         DEFAULT_MAX_FILE_BYTES

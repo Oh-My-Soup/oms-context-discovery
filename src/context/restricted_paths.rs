@@ -6,10 +6,29 @@
 //! `/private/{etc,tmp,var}` links and Windows 8.3 short names or trailing dots/spaces) cannot
 //! bypass user-configured `restricted_paths`. Unparseable or ambiguous entries fail closed.
 
-use std::path::{Component, Path, PathBuf, is_separator};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    fs::DirEntry,
+    path::{Component, Path, PathBuf, PrefixComponent, is_separator},
+};
 
-use oms_platform_fs_safe::names::may_be_same_name;
+use oms_platform_fs_safe::{
+    glob_match,
+    names::{may_be_same_name, name_key},
+};
 use oms_platform_user::{canonicalize, home_dir};
+
+use crate::fs_utils::DiscoveryContext;
+
+/// A segment that stands for any number of folders, also none.
+const ANY_FOLDERS: &str = "**";
+
+/// Maximum paths that the braces of one entry may stand for (`CS-37`).
+const MAX_BRACE_ALTERNATIVES: usize = 256;
+
+/// Maximum directory entries read to find the links that one entry names (`CS-37`).
+const MAX_SCANNED_NAMES: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NormalizedAbsPath {
@@ -20,10 +39,18 @@ struct NormalizedAbsPath {
 /// Workspace-scoped matcher for user-configured `restricted_paths` entries (`R13`, `CS-48`).
 ///
 /// Entries may be workspace-relative (e.g. `"secrets"`, `"Private/keys"`), absolute (e.g.
-/// `"/repo/secrets"`), or home-prefixed (`"~/.ssh"`). Path components are compared with
-/// [`oms_platform_fs_safe::names::may_be_same_name`]. Entries containing `..`, NUL bytes,
-/// unexpandable `~` prefixes, ambiguous platform prefixes, or empty/root paths fail closed by
-/// restricting all paths.
+/// `"/repo/secrets"`), or home-prefixed (`"~/.ssh"`). An entry that is a link restricts its target
+/// too. Path components are compared with [`oms_platform_fs_safe::names::may_be_same_name`].
+///
+/// An entry with wildcards counts as the literal path and as a pattern: `*`, `?` and `[a-z]` match
+/// within one name, `**` matches any number of folders, `{a,b}` stands for both. Everything below a
+/// match is restricted too. A pattern without a separator, such as `"*.env"`, matches at any depth
+/// of the workspace. Links are not searched for behind a `**`. A blank entry names nothing and is
+/// ignored.
+///
+/// Entries containing `..`, NUL bytes, unexpandable `~` prefixes, or ambiguous platform prefixes
+/// fail closed by restricting all paths. So does any entry if the workspace root itself cannot be
+/// compared, such as a Windows network share.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestrictedPathMatcher {
     restrict_all: bool,
@@ -36,105 +63,135 @@ impl RestrictedPathMatcher {
     /// Build a matcher anchored at `workspace_root` from raw `restricted_paths` configuration
     /// strings.
     pub fn new(workspace_root: &Path, restricted_paths: &[String]) -> Self {
+        Self::with_homes(workspace_root, restricted_paths, home_dir().as_slice())
+    }
+
+    /// Like [`Self::new`] for the workspace of `ctx`. `~` also stands for the home folder of `ctx`,
+    /// which can be another one than that of the system.
+    pub fn for_context(ctx: &DiscoveryContext, restricted_paths: &[String]) -> Self {
+        let homes: Vec<PathBuf> = home_dir().into_iter().chain(ctx.home.clone()).collect();
+        Self::with_homes(ctx.workspace_root(), restricted_paths, &homes)
+    }
+
+    fn with_homes(workspace_root: &Path, restricted_paths: &[String], homes: &[PathBuf]) -> Self {
         let canonical_root =
             canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-        let mut root_variants = Vec::new();
-        for root in [workspace_root, canonical_root.as_path()] {
-            if let Some(normalized) = normalize_absolute_path(root) {
-                if !root_variants.contains(&normalized) {
-                    root_variants.push(normalized);
-                }
-            }
+        let canonical_variant = normalize_absolute_path(&canonical_root);
+        let is_root_comparable = canonical_variant.is_some();
+        let mut root_variants: Vec<NormalizedAbsPath> = canonical_variant.into_iter().collect();
+        if let Some(raw_variant) = normalize_absolute_path(workspace_root) {
+            push_unique(&mut root_variants, raw_variant);
         }
 
-        let home = home_dir();
-        let mut restrict_all = false;
-        let mut relative_prefixes = Vec::new();
-        let mut absolute_prefixes = Vec::new();
-
+        let mut matcher = Self {
+            restrict_all: false,
+            relative_prefixes: Vec::new(),
+            absolute_prefixes: Vec::new(),
+            root_variants,
+        };
         for raw in restricted_paths {
-            let entry = raw.trim();
-            if entry.is_empty() {
-                continue;
+            for entry in entry_spellings(raw) {
+                let added = matcher.add_entry(entry, &canonical_root, homes);
+                matcher.restrict_all |= added.is_none() || !is_root_comparable;
             }
-            if entry.contains('\0') {
-                restrict_all = true;
-                continue;
-            }
-            if cfg!(unix) && (entry.contains('\\') || has_windows_drive(entry)) {
-                restrict_all = true;
-                continue;
-            }
+        }
+        matcher
+    }
 
-            let expanded = if entry == "~" {
-                let Some(home_path) = home.as_deref() else {
-                    restrict_all = true;
-                    continue;
-                };
-                home_path.to_path_buf()
-            } else if let Some(rest) = entry.strip_prefix('~') {
-                if rest.starts_with(is_separator) {
-                    let Some(home_path) = home.as_deref() else {
-                        restrict_all = true;
-                        continue;
-                    };
-                    home_path.join(rest.trim_start_matches(is_separator))
-                } else {
-                    // `~user/...` home expansion is unknown; fail closed.
-                    restrict_all = true;
-                    continue;
-                }
-            } else {
-                PathBuf::from(entry)
+    /// Returns `None` if `entry` cannot be compared with other paths.
+    fn add_entry(&mut self, entry: &str, root: &Path, homes: &[PathBuf]) -> Option<()> {
+        if entry.contains('\0') || (cfg!(unix) && entry.contains('\\')) {
+            return None;
+        }
+
+        for alternative in expand_braces(entry)? {
+            for path in expand_home(&alternative, homes)? {
+                self.add_path(&path, root)?;
+            }
+        }
+        Some(())
+    }
+
+    fn add_path(&mut self, path: &Path, root: &Path) -> Option<()> {
+        let (start, on_disk) = if path.is_absolute() {
+            let absolute = normalize_absolute_path(path)?;
+            if cfg!(target_os = "macos") && can_reach_macos_system_links(&absolute.segments) {
+                return None;
+            }
+            push_unique(
+                &mut self.absolute_prefixes,
+                NormalizedAbsPath {
+                    segments: split_any_folders(absolute.segments),
+                    ..absolute
+                },
+            );
+            (path.ancestors().last()?, path.to_path_buf())
+        } else {
+            let mut segments = split_any_folders(normalize_relative_segments(path)?);
+            if matches!(segments.as_slice(), [only] if has_wildcard(only)) {
+                segments.insert(0, ANY_FOLDERS.to_owned());
+            }
+            push_unique(&mut self.relative_prefixes, segments);
+            (root, root.join(path))
+        };
+
+        // The path can be a link, or lead through one: the target is then restricted too.
+        if let Ok(real) = canonicalize(&on_disk) {
+            push_unique(&mut self.absolute_prefixes, normalize_absolute_path(&real)?);
+        }
+        self.add_link_targets(start, &normal_names(path)?)
+    }
+
+    /// Restrict the targets of all links below `start` that `names` can mean. The text of an entry
+    /// can differ from the name on disk, so the names are compared and not only opened.
+    fn add_link_targets(&mut self, start: &Path, names: &[String]) -> Option<()> {
+        let names = split_any_folders(names.to_vec());
+        let mut scanned: usize = 0;
+        let mut open = vec![(start.to_path_buf(), names.as_slice())];
+        while let Some((folder, names)) = open.pop() {
+            let Some((name, rest)) = names.split_first().filter(|(name, _)| *name != ANY_FOLDERS)
+            else {
+                continue;
+            };
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
             };
 
-            if has_ambiguous_parent_segment(&expanded) {
-                restrict_all = true;
-                continue;
-            }
+            for entry in entries.flatten() {
+                scanned = scanned.saturating_add(1);
+                if scanned > MAX_SCANNED_NAMES {
+                    return None;
+                }
+                let is_named = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|on_disk| segment_matches(name, on_disk));
+                if !is_named {
+                    continue;
+                }
 
-            let looks_absolute = expanded.is_absolute()
-                || has_windows_drive(entry)
-                || entry.starts_with('/')
-                || (cfg!(windows) && entry.starts_with('\\'));
-
-            if looks_absolute {
-                let Some(norm_raw) = normalize_absolute_path(&expanded) else {
-                    restrict_all = true;
-                    continue;
-                };
-                if !absolute_prefixes.contains(&norm_raw) {
-                    absolute_prefixes.push(norm_raw);
-                }
-                if let Ok(real_entry) = canonicalize(&expanded) {
-                    if let Some(norm_real) = normalize_absolute_path(&real_entry) {
-                        if !absolute_prefixes.contains(&norm_real) {
-                            absolute_prefixes.push(norm_real);
-                        }
-                    }
-                }
-            } else {
-                let Some(segments) = normalize_relative_segments(&expanded) else {
-                    restrict_all = true;
-                    continue;
-                };
-                if segments.is_empty() {
-                    // `.` / `./` restricts the entire workspace.
-                    restrict_all = true;
-                    continue;
-                }
-                if !relative_prefixes.contains(&segments) {
-                    relative_prefixes.push(segments);
-                }
+                let path = self.follow_link(&entry, rest)?;
+                open.push((path, rest));
             }
         }
+        Some(())
+    }
 
-        Self {
-            restrict_all,
-            relative_prefixes,
-            absolute_prefixes,
-            root_variants,
+    /// The real path of `entry`. If it is a link, `rest` below its target is restricted.
+    fn follow_link(&mut self, entry: &DirEntry, rest: &[String]) -> Option<PathBuf> {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            return Some(path);
         }
+        // A link that leads nowhere brings no file into the prompt.
+        let Ok(real) = canonicalize(&path) else {
+            return Some(path);
+        };
+
+        let mut target = normalize_absolute_path(&real)?;
+        target.segments.extend_from_slice(rest);
+        push_unique(&mut self.absolute_prefixes, target);
+        Some(real)
     }
 
     /// Returns `true` when no restricted-path rules are active.
@@ -143,47 +200,17 @@ impl RestrictedPathMatcher {
     }
 
     /// Returns `true` if a workspace-relative forward-slash path (such as `"private/key.md"`)
-    /// matches any configured restricted path.
+    /// matches any configured restricted path. Looks at the text alone, without resolving links.
+    /// Fails closed (`true`) if rules are active and the path is not a plain relative path.
     pub fn is_restricted_relative(&self, rel_slash_path: &str) -> bool {
         if self.is_empty() {
             return false;
         }
-        if self.restrict_all {
+        // A backslash separates names on Windows only, so its meaning is not certain.
+        if self.restrict_all || rel_slash_path.contains(['\0', '\\']) {
             return true;
         }
-
-        let target_segments: Vec<&str> = rel_slash_path
-            .split('/')
-            .filter(|segment| !segment.is_empty() && *segment != ".")
-            .collect();
-        if target_segments.is_empty() {
-            return false;
-        }
-
-        if self
-            .relative_prefixes
-            .iter()
-            .any(|prefix| segments_start_with(&target_segments, prefix))
-        {
-            return true;
-        }
-
-        if !self.absolute_prefixes.is_empty() {
-            for root in &self.root_variants {
-                let mut full_segments: Vec<&str> =
-                    Vec::with_capacity(root.segments.len().saturating_add(target_segments.len()));
-                full_segments.extend(root.segments.iter().map(String::as_str));
-                full_segments.extend(target_segments.iter().copied());
-                if self.absolute_prefixes.iter().any(|prefix| {
-                    prefix.root_key == root.root_key
-                        && segments_start_with(&full_segments, &prefix.segments)
-                }) {
-                    return true;
-                }
-            }
-        }
-
-        false
+        self.is_restricted_below_root(Path::new(rel_slash_path))
     }
 
     /// Returns `true` if `path` (absolute or workspace-relative) matches any configured restricted
@@ -195,78 +222,241 @@ impl RestrictedPathMatcher {
         if self.restrict_all {
             return true;
         }
-
         if !path.is_absolute() {
-            let Some(segments) = normalize_relative_segments(path) else {
-                return true;
-            };
-            let joined = segments.join("/");
-            return self.is_restricted_relative(&joined);
+            return self.is_restricted_below_root(path);
         }
+        if self.is_restricted_absolute(path) {
+            return true;
+        }
+        canonicalize(path).is_ok_and(|real| self.is_restricted_absolute(&real))
+    }
 
-        let mut candidates = Vec::with_capacity(2);
-        let Some(norm_raw) = normalize_absolute_path(path) else {
+    /// Whether discovery must leave out `path`, checked before it is read. Adds a warning if the
+    /// file exists.
+    pub(crate) fn skips(&self, path: &Path, warnings: &mut Vec<String>) -> bool {
+        if !self.is_restricted_path(path) {
+            return false;
+        }
+        if path.symlink_metadata().is_ok() {
+            warnings.push(format!(
+                "skipping `{}`: matches `restricted_paths`",
+                path.display()
+            ));
+        }
+        true
+    }
+
+    fn is_restricted_below_root(&self, path: &Path) -> bool {
+        let Some(target) = normalize_relative_segments(path) else {
             return true;
         };
-        candidates.push(norm_raw);
-        if let Ok(real_path) = canonicalize(path) {
-            if let Some(norm_real) = normalize_absolute_path(&real_path) {
-                if !candidates.contains(&norm_real) {
-                    candidates.push(norm_real);
-                }
-            }
-        }
-
-        for candidate in &candidates {
-            let cand_refs: Vec<&str> = candidate.segments.iter().map(String::as_str).collect();
-            if self.absolute_prefixes.iter().any(|prefix| {
-                prefix.root_key == candidate.root_key
-                    && segments_start_with(&cand_refs, &prefix.segments)
-            }) {
-                return true;
-            }
-            for root in &self.root_variants {
-                if root.root_key == candidate.root_key
-                    && segments_start_with(&cand_refs, &root.segments)
-                {
-                    if let Some(rel_slice) = cand_refs.get(root.segments.len()..) {
-                        if !rel_slice.is_empty()
-                            && self
-                                .relative_prefixes
-                                .iter()
-                                .any(|prefix| segments_start_with(rel_slice, prefix))
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        false
+        self.matches_relative(&target)
+            || self.root_variants.iter().any(|root| {
+                self.matches_absolute(&root.root_key, &root.segments.iter().chain(&target))
+            })
     }
+
+    fn is_restricted_absolute(&self, path: &Path) -> bool {
+        let Some(target) = normalize_absolute_path(path) else {
+            return true;
+        };
+        if self.matches_absolute(&target.root_key, &target.segments.iter()) {
+            return true;
+        }
+        self.root_variants.iter().any(|root| {
+            root.root_key == target.root_key
+                && starts_with(target.segments.iter(), &root.segments)
+                && target
+                    .segments
+                    .get(root.segments.len()..)
+                    .is_some_and(|below_root| self.matches_relative(below_root))
+        })
+    }
+
+    fn matches_relative(&self, target: &[String]) -> bool {
+        self.relative_prefixes
+            .iter()
+            .any(|prefix| starts_with(target.iter(), prefix))
+    }
+
+    fn matches_absolute<'path>(
+        &self,
+        root_key: &str,
+        target: &(impl Iterator<Item = &'path String> + Clone),
+    ) -> bool {
+        self.absolute_prefixes.iter().any(|prefix| {
+            prefix.root_key == root_key && starts_with(target.clone(), &prefix.segments)
+        })
+    }
+}
+
+fn push_unique<Item: PartialEq>(items: &mut Vec<Item>, item: Item) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
+}
+
+/// The texts that `raw` can mean, none if it is blank. A file name can start or end with a space, so
+/// an entry counts with and without them.
+pub(crate) fn entry_spellings(raw: &str) -> BTreeSet<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return BTreeSet::new();
+    }
+    BTreeSet::from([trimmed, raw])
+}
+
+/// `entry` as it is, and every path that its braces stand for. `None` if there are too many.
+fn expand_braces(entry: &str) -> Option<BTreeSet<String>> {
+    let mut expanded = BTreeSet::from([entry.to_owned()]);
+    let mut open = vec![entry.to_owned()];
+    while let Some(text) = open.pop() {
+        let Some((before, alternatives, after)) = innermost_braces(&text) else {
+            expanded.insert(text);
+            continue;
+        };
+        for alternative in alternatives.split(',') {
+            open.push(format!("{before}{alternative}{after}"));
+        }
+        if open.len().saturating_add(expanded.len()) > MAX_BRACE_ALTERNATIVES {
+            return None;
+        }
+    }
+    Some(expanded)
+}
+
+/// The text before, in and behind the first pair of braces that has no braces in it.
+fn innermost_braces(text: &str) -> Option<(&str, &str, &str)> {
+    text.match_indices('}').find_map(|(end, _)| {
+        let (head, tail) = text.split_at_checked(end)?;
+        let (before, alternatives) = head.rsplit_once('{')?;
+        Some((before, alternatives, tail.strip_prefix('}')?))
+    })
+}
+
+/// The paths that `entry` stands for, one for each home folder if it starts with `~`. `None` if the
+/// text does not say where it leads.
+fn expand_home(entry: &str, homes: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    if cfg!(unix) && has_windows_drive(entry) {
+        return None;
+    }
+
+    let paths = match entry.strip_prefix('~') {
+        None => vec![PathBuf::from(entry)],
+        Some(rest) => {
+            let below_home = rest.trim_start_matches(is_separator);
+            let names_other_home = !rest.is_empty() && !rest.starts_with(is_separator);
+            // Joining a path with a drive would silently drop the home folder.
+            if names_other_home || has_windows_drive(below_home) || homes.is_empty() {
+                return None;
+            }
+            homes.iter().map(|home| home.join(below_home)).collect()
+        }
+    };
+    Some(paths)
+}
+
+/// Whether `name` is a pattern. A `[` that is never closed is an ordinary character.
+fn has_wildcard(name: &str) -> bool {
+    name.contains(['*', '?'])
+        || name
+            .split_once('[')
+            .is_some_and(|(_, behind)| behind.contains(']'))
+}
+
+/// Put every `**` into a segment of its own. Behind a `**` inside a name, such as `a**b`, the
+/// pattern can go on in another folder, so the result ends there and restricts at least as much.
+fn split_any_folders(names: Vec<String>) -> Vec<String> {
+    let mut segments = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(behind) = name.strip_prefix(ANY_FOLDERS) else {
+            if let Some((before, _)) = name.split_once(ANY_FOLDERS) {
+                segments.push(format!("{before}*"));
+                return segments;
+            }
+            segments.push(name);
+            continue;
+        };
+
+        segments.push(ANY_FOLDERS.to_owned());
+        let behind = behind.trim_start_matches('*');
+        if let Some((before, _)) = behind.split_once(ANY_FOLDERS) {
+            segments.push(format!("*{before}*"));
+            return segments;
+        }
+        if !behind.is_empty() {
+            segments.push(format!("*{behind}"));
+        }
+    }
+    segments
+}
+
+/// Whether the restricted `segment` can mean `name`, also in another spelling.
+fn segment_matches(segment: &str, name: &str) -> bool {
+    if may_be_same_name(segment, name) {
+        return true;
+    }
+    if !has_wildcard(segment) {
+        return false;
+    }
+    // Only a Windows short name can be the same as a name that no file has.
+    if may_be_same_name(name, "*") {
+        return true;
+    }
+
+    // Windows opens `a.env` for `a.env.` and for the stream name `a.env::$DATA` too.
+    let name = if cfg!(windows) {
+        let without_stream = name.split_once(':').map_or(name, |(file, _)| file);
+        without_stream.trim_end_matches(['.', ' '])
+    } else {
+        name
+    };
+
+    // The key joins upper and lower case, but `[!a]` matches `A` only in the original text.
+    let (segment_key, key) = (name_key(segment), name_key(name));
+    if segment_key.is_ascii() && key.is_ascii() {
+        return pattern_may_match(segment, name) || pattern_may_match(&segment_key, &key);
+    }
+    pattern_may_match(segment, name) || pattern_may_match(&widened(&segment_key), &key)
+}
+
+/// `true` also for a pattern that is malformed: [`glob_match`] then returns `false` for the pattern
+/// and for its negation.
+fn pattern_may_match(pattern: &str, name: &str) -> bool {
+    !glob_match(&format!("!{pattern}"), name)
+}
+
+/// A pattern that matches at least as much and does not count characters. One letter with an accent
+/// can be one character or two.
+fn widened(pattern: &str) -> String {
+    let (before_class, has_class) = match pattern.split_once('[') {
+        Some((before, _)) => (before, true),
+        None => (pattern, false),
+    };
+    before_class
+        .chars()
+        .map(|character| match character {
+            '?' => '*',
+            other if !other.is_ascii() => '*',
+            other => other,
+        })
+        .chain(has_class.then_some('*'))
+        .collect()
 }
 
 fn has_windows_drive(raw: &str) -> bool {
     matches!(raw.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
-fn has_ambiguous_parent_segment(path: &Path) -> bool {
-    for component in path.components() {
-        match component {
-            Component::ParentDir => return true,
-            Component::Normal(seg) if cfg!(windows) => {
-                // Windows drops trailing dots and spaces, so `.. ` can resolve to `..`.
-                if let Some(text) = seg.to_str() {
-                    if !matches!(text, "" | ".") && text.trim_end_matches(['.', ' ']).is_empty() {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+/// Windows drops trailing dots and spaces, so a name like `.. ` can resolve to `..`.
+fn is_parent_alias(name: &str) -> bool {
+    cfg!(windows) && name.trim_end_matches(['.', ' ']).is_empty()
+}
+
+fn comparable_name(name: &OsStr) -> Option<String> {
+    name.to_str()
+        .filter(|text| !is_parent_alias(text))
+        .map(ToOwned::to_owned)
 }
 
 fn normalize_relative_segments(path: &Path) -> Option<Vec<String>> {
@@ -274,57 +464,74 @@ fn normalize_relative_segments(path: &Path) -> Option<Vec<String>> {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::Normal(seg) => {
-                let text = seg.to_str()?;
-                if !text.is_empty() {
-                    segments.push(text.to_owned());
-                }
-            }
+            Component::Normal(name) => segments.push(comparable_name(name)?),
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
     Some(segments)
 }
 
-fn normalize_absolute_path(path: &Path) -> Option<NormalizedAbsPath> {
-    let mut root_key = String::from("/");
-    let mut has_root = false;
-    let mut segments = Vec::new();
+/// The names in `path`, without a drive or root folder.
+fn normal_names(path: &Path) -> Option<Vec<String>> {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(comparable_name(name)),
+            _ => None,
+        })
+        .collect()
+}
 
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                let raw = prefix.as_os_str().to_str()?;
-                let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
-                if stripped.len() == 2 && has_windows_drive(stripped) {
-                    root_key = stripped.to_ascii_lowercase();
-                } else {
-                    // Reject UNC, device (`\\.\`), and verbatim non-drive prefixes fail-closed.
-                    return None;
-                }
-            }
-            Component::RootDir => {
-                has_root = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => return None,
-            Component::Normal(seg) => {
-                let text = seg.to_str()?;
-                if !text.is_empty() {
-                    segments.push(text.to_owned());
-                }
-            }
-        }
+/// `None` for a UNC, device (`\\.\`) or other prefix that is not a plain drive.
+fn drive_key(prefix: PrefixComponent<'_>) -> Option<String> {
+    let raw = prefix.as_os_str().to_str()?;
+    let drive = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    (drive.len() == 2 && has_windows_drive(drive)).then(|| drive.to_ascii_lowercase())
+}
+
+fn normalize_absolute_path(path: &Path) -> Option<NormalizedAbsPath> {
+    // On Windows this also refuses `/secrets`, which does not name its drive.
+    if !path.is_absolute() {
+        return None;
     }
 
-    if !has_root {
-        return None;
+    let mut root_key = String::from("/");
+    let mut segments = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => root_key = drive_key(prefix)?,
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => return None,
+            Component::Normal(name) => segments.push(comparable_name(name)?),
+        }
     }
 
     #[cfg(target_os = "macos")]
     let segments = strip_macos_system_links(&segments);
 
     Some(NormalizedAbsPath { root_key, segments })
+}
+
+/// Whether macOS shows other folders below this one that [`strip_macos_system_links`] moves away
+/// from it: `/private`, `/System` and `/System/Volumes`.
+fn is_above_macos_system_links(segments: &[String]) -> bool {
+    let is_path = |expected: &[&str]| {
+        segments.len() == expected.len()
+            && segments
+                .iter()
+                .zip(expected)
+                .all(|(segment, name)| segment.eq_ignore_ascii_case(name))
+    };
+    is_path(&["private"]) || is_path(&["System"]) || is_path(&["System", "Volumes"])
+}
+
+/// Whether an entry is such a folder, or a pattern that can match one or what it hides.
+fn can_reach_macos_system_links(segments: &[String]) -> bool {
+    let fixed_len = segments
+        .iter()
+        .take_while(|segment| !has_wildcard(segment))
+        .count();
+    let fixed = segments.get(..fixed_len).unwrap_or(segments);
+    is_above_macos_system_links(fixed) || (fixed.is_empty() && !segments.is_empty())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -359,21 +566,42 @@ fn strip_macos_system_links(segments: &[String]) -> Vec<String> {
     after_private.to_vec()
 }
 
-fn segments_start_with(target: &[&str], prefix: &[String]) -> bool {
-    if prefix.len() > target.len() {
+/// Whether `target` is the restricted `prefix` or lies below it.
+fn starts_with<'path>(
+    mut target: impl Iterator<Item = &'path String> + Clone,
+    prefix: &[String],
+) -> bool {
+    let mut groups = prefix.split(|segment| segment == ANY_FOLDERS);
+    let first = groups.next().unwrap_or_default();
+    if !skip_segments(&mut target, first) {
         return false;
     }
-    prefix
-        .iter()
-        .zip(target.iter())
-        .all(|(restricted_seg, target_seg)| segment_matches(restricted_seg, target_seg))
+
+    // The first place where a group fits leaves the most names for the groups behind it.
+    groups.all(|group| {
+        loop {
+            let mut behind = target.clone();
+            if skip_segments(&mut behind, group) {
+                target = behind;
+                return true;
+            }
+            if target.next().is_none() {
+                return false;
+            }
+        }
+    })
 }
 
-fn segment_matches(restricted_seg: &str, target_seg: &str) -> bool {
-    may_be_same_name(restricted_seg, target_seg)
-        || (!restricted_seg.is_empty()
-            && !target_seg.is_empty()
-            && restricted_seg.contains(['*', '?', '[', '{']))
+/// Move `target` behind `segments`. `false` if they do not match.
+fn skip_segments<'path>(
+    target: &mut impl Iterator<Item = &'path String>,
+    segments: &[String],
+) -> bool {
+    segments.iter().all(|segment| {
+        target
+            .next()
+            .is_some_and(|name| segment_matches(segment, name))
+    })
 }
 
 #[cfg(test)]
@@ -428,5 +656,21 @@ mod tests {
             strip_macos_system_links(&plain),
             vec!["private", "other", "repo"]
         );
+    }
+
+    #[test]
+    fn folders_above_the_macos_system_links_are_found() {
+        let segments =
+            |path: &str| -> Vec<String> { path.split('/').map(ToOwned::to_owned).collect() };
+        for path in ["private", "System", "system/volumes"] {
+            assert!(is_above_macos_system_links(&segments(path)), "{path}");
+        }
+        for path in ["private", "private/*/x", "Sys*/x", "**/x"] {
+            assert!(can_reach_macos_system_links(&segments(path)), "{path}");
+        }
+        assert!(!can_reach_macos_system_links(&segments("Users/*/x")));
+        for path in ["private/notes", "Users", "System/Library"] {
+            assert!(!is_above_macos_system_links(&segments(path)), "{path}");
+        }
     }
 }

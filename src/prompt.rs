@@ -16,7 +16,10 @@ pub mod personalities;
 mod render;
 pub mod workspace_tree;
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, MessageRole, ModelRole, PromptPrefixFingerprint,
@@ -35,7 +38,7 @@ pub use self::{
         compose_append_prompt, discover_append_system_prompt,
         discover_append_system_prompt_with_restricted_paths, discover_system_prompt_override,
         discover_system_prompt_override_with_restricted_paths, discover_title_system_prompt,
-        match_model_override,
+        discover_title_system_prompt_with_restricted_paths, match_model_override,
     },
     personalities::{
         DEFAULT_PERSONALITY_SPEC, FRIENDLY_PERSONALITY_SPEC, PRAGMATIC_PERSONALITY_SPEC,
@@ -53,11 +56,13 @@ use self::{
         build_placed_messages, format_tools_inventory, render_dynamic_project_context,
         render_static_prefix,
     },
+    workspace_tree::build_unrestricted_workspace_tree,
 };
 use crate::{
     context::{
         ContextDiscoveryConfig, ContextFile, MAX_NESTED_AGENTS_MD, RestrictedPathMatcher,
         dedupe_contained_context_files, discover_project_context,
+        restricted_paths::entry_spellings,
     },
     error::ContextDiscoveryError,
     frontmatter::prompt_source_contains_content,
@@ -325,9 +330,10 @@ impl SystemPromptBuilder {
         self
     }
 
-    /// Skip unread any project context file, project prompt override (`.oms/SYSTEM.md`,
-    /// `.oms/APPEND_SYSTEM.md`, etc.), or direct/transitive `@import` target matching
-    /// `restricted_paths` (`R13`, `CS-48`).
+    /// Keep everything that matches `restricted_paths` out of the prompt (`R13`, `CS-48`): context
+    /// files, prompt overrides, `PERSONALITY.md`, direct and transitive `@import` targets, skills,
+    /// rules, additional workspace roots, and entries of the `<workspace-tree>` that this builder
+    /// makes itself.
     pub fn with_restricted_paths(mut self, restricted_paths: Vec<String>) -> Self {
         self.context_config.restricted_paths = restricted_paths;
         self
@@ -377,7 +383,7 @@ impl SystemPromptBuilder {
 
     /// Build the modular system prompt, separating the cacheable static prefix from the trailing
     /// dynamic `<project-context>` block.
-    pub fn build(self) -> Result<BuiltSystemPrompt, ContextDiscoveryError> {
+    pub fn build(mut self) -> Result<BuiltSystemPrompt, ContextDiscoveryError> {
         if self.cli_overrides.system_prompt.is_some()
             && self.cli_overrides.system_prompt_template.is_some()
         {
@@ -388,10 +394,21 @@ impl SystemPromptBuilder {
         }
 
         let mut warnings = Vec::new();
+        let restricted =
+            RestrictedPathMatcher::for_context(&self.ctx, &self.context_config.restricted_paths);
+        retain_unrestricted(&mut self.skills, &restricted, &mut warnings, |skill| {
+            Some(&skill.file_path)
+        });
+        for rules in [&mut self.generic_rules, &mut self.domain_rules] {
+            retain_unrestricted(rules, &restricted, &mut warnings, |rule| {
+                rule.source_path.as_deref()
+            });
+        }
 
         let import_policy = OverrideImportPolicy {
             at_import_config: self.context_config.at_import_config,
             restricted_paths: &self.context_config.restricted_paths,
+            restricted: &restricted,
         };
 
         let user_append = resolve_append_prompt(
@@ -408,6 +425,7 @@ impl SystemPromptBuilder {
             &self.ctx,
             self.context_files,
             &self.context_config,
+            &restricted,
             self.no_context_files,
             &self.additional_workspace_roots,
             &mut warnings,
@@ -415,7 +433,7 @@ impl SystemPromptBuilder {
 
         let personality_block = resolve_personality_block(
             self.personality,
-            self.ctx.agent_dir.as_deref(),
+            unrestricted_personality_dir(&self.ctx, &restricted, &mut warnings),
             self.max_file_bytes,
             &mut warnings,
         );
@@ -471,13 +489,13 @@ impl SystemPromptBuilder {
             .unwrap_or_else(EnvironmentFacts::collect_current);
         let workspace_tree = match (self.workspace_tree_override, self.workspace_tree_config) {
             (Some(summary), _) => Some(summary),
-            (None, Some(tree_cfg)) => match build_workspace_tree(&self.ctx.cwd, tree_cfg) {
-                Ok(summary) => Some(summary),
-                Err(error) => {
-                    warnings.push(format!("failed to build workspace tree: {error}"));
-                    None
-                }
-            },
+            (None, Some(tree_cfg)) => {
+                build_unrestricted_workspace_tree(&self.ctx, tree_cfg, &restricted)
+                    .inspect_err(|error| {
+                        warnings.push(format!("failed to build workspace tree: {error}"));
+                    })
+                    .ok()
+            }
             (None, None) => None,
         };
 
@@ -534,10 +552,63 @@ impl SystemPromptBuilder {
     }
 }
 
+/// Drop every item that was loaded from a restricted file.
+fn retain_unrestricted<Item>(
+    items: &mut Vec<Item>,
+    restricted: &RestrictedPathMatcher,
+    warnings: &mut Vec<String>,
+    source_path: impl Fn(&Item) -> Option<&Path>,
+) {
+    items.retain(|item| {
+        let Some(path) = source_path(item).filter(|path| restricted.is_restricted_path(path))
+        else {
+            return true;
+        };
+        warnings.push(format!(
+            "skipping `{}`: matches `restricted_paths`",
+            path.display()
+        ));
+        false
+    });
+}
+
+/// The agent directory, unless its `PERSONALITY.md` is restricted.
+fn unrestricted_personality_dir<'ctx>(
+    ctx: &'ctx DiscoveryContext,
+    restricted: &RestrictedPathMatcher,
+    warnings: &mut Vec<String>,
+) -> Option<&'ctx Path> {
+    let agent_dir = ctx.agent_dir.as_deref()?;
+    let file = agent_dir.join("PERSONALITY.md");
+    if !restricted.is_restricted_path(&file) {
+        return Some(agent_dir);
+    }
+
+    if file.exists() {
+        warnings.push(format!(
+            "skipping `{}`: matches `restricted_paths`",
+            file.display()
+        ));
+    }
+    None
+}
+
+/// `entries` of the primary workspace for a search that starts at another root: a relative entry
+/// must keep restricting the folder in the primary workspace, also if the other root is inside it.
+fn restricted_paths_for_other_root(primary_root: &Path, entries: &[String]) -> Vec<String> {
+    let in_primary_root = entries
+        .iter()
+        .flat_map(|entry| entry_spellings(entry))
+        .filter(|entry| !entry.starts_with('~') && !Path::new(entry).is_absolute())
+        .map(|entry| primary_root.join(entry).to_string_lossy().into_owned());
+    entries.iter().cloned().chain(in_primary_root).collect()
+}
+
 fn load_all_workspace_contexts(
     ctx: &DiscoveryContext,
     provided_files: Option<Vec<ContextFile>>,
     context_config: &ContextDiscoveryConfig,
+    restricted: &RestrictedPathMatcher,
     no_context_files: bool,
     additional_roots: &[PathBuf],
     warnings: &mut Vec<String>,
@@ -546,10 +617,8 @@ fn load_all_workspace_contexts(
     let mut all_nested = BTreeSet::new();
 
     if let Some(files) = provided_files {
-        let restricted =
-            RestrictedPathMatcher::new(ctx.workspace_root(), &context_config.restricted_paths);
         for file in files {
-            if !restricted.is_empty() && restricted.is_restricted_path(&file.path) {
+            if restricted.is_restricted_path(&file.path) {
                 warnings.push(format!(
                     "skipping context file `{}`: matches `restricted_paths`",
                     file.display_path
@@ -578,6 +647,13 @@ fn load_all_workspace_contexts(
     let primary_key = canonical_dedupe_key(&ctx.cwd);
     let mut seen_roots = BTreeSet::from([primary_key]);
     let mut extra_roots_display = Vec::new();
+    let extra_config = ContextDiscoveryConfig {
+        restricted_paths: restricted_paths_for_other_root(
+            ctx.workspace_root(),
+            &context_config.restricted_paths,
+        ),
+        ..context_config.clone()
+    };
 
     for root in additional_roots {
         // Validate every additional workspace root BEFORE displaying or discovering from it so
@@ -597,6 +673,13 @@ fn load_all_workspace_contexts(
         if !seen_roots.insert(root_key) {
             continue;
         }
+        if restricted.is_restricted_path(&extra_ctx.cwd) {
+            warnings.push(format!(
+                "skipping additional workspace root `{}`: matches `restricted_paths`",
+                extra_ctx.cwd.display()
+            ));
+            continue;
+        }
         let display_root = forward_slash_display(&extra_ctx.cwd);
         extra_roots_display.push(display_root.clone());
 
@@ -604,7 +687,7 @@ fn load_all_workspace_contexts(
             continue;
         }
 
-        match discover_project_context(&extra_ctx, context_config) {
+        match discover_project_context(&extra_ctx, &extra_config) {
             Ok(extra_discovered) => {
                 all_files.extend(extra_discovered.files);
                 for nested in extra_discovered.nested_agents_md {
