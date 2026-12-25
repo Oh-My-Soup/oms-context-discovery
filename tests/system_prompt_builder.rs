@@ -727,3 +727,139 @@ fn invalid_nonexistent_and_symlinked_additional_workspace_roots_do_not_leak() {
     assert!(dynamic_valid.contains("<workspace-roots>"));
     assert!(dynamic_valid.contains(&canonical_extra));
 }
+
+#[test]
+fn system_prompt_builder_filters_restricted_imports_in_system_append_and_agents_files() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    write_file(&repo.join("secrets/one.md"), "SECRET_ONE_DO_NOT_LEAK");
+    write_file(&repo.join("private/four.md"), "PRIVATE_FOUR_DO_NOT_LEAK");
+    write_file(&repo.join("docs/allowed.md"), "ALLOWED_DOC_CONTENT");
+    write_file(
+        &repo.join(".oms/SYSTEM.md"),
+        "System override body.\n@../secrets/one.md\n@../private/four.md\n@../docs/allowed.md\n",
+    );
+    write_file(
+        &repo.join(".oms/APPEND_SYSTEM.md"),
+        "Append override body.\n@../secrets/one.md\n@../private/four.md\n@../docs/allowed.md\n",
+    );
+    write_file(
+        &repo.join("AGENTS.md"),
+        "Repo rules.\n@private/four.md\n@secrets/one.md\n@docs/allowed.md\n",
+    );
+
+    let ctx = DiscoveryContext::with_options(&repo, isolated_options(&sandbox)).expect("ctx");
+    let restricted = vec!["secrets".to_owned(), "Private".to_owned()];
+
+    let built = SystemPromptBuilder::new(ctx.clone())
+        .with_environment_facts(fixed_env())
+        .with_restricted_paths(restricted.clone())
+        .build()
+        .expect("build with restricted paths");
+
+    let dynamic = built.dynamic_project_context.as_deref().expect("dynamic");
+    assert!(
+        !built.static_prefix.contains("SECRET_ONE_DO_NOT_LEAK")
+            && !built.static_prefix.contains("PRIVATE_FOUR_DO_NOT_LEAK"),
+        ".oms/SYSTEM.md leaked restricted @import into static_prefix: {}",
+        built.static_prefix
+    );
+    assert!(
+        !dynamic.contains("SECRET_ONE_DO_NOT_LEAK")
+            && !dynamic.contains("PRIVATE_FOUR_DO_NOT_LEAK"),
+        ".oms/APPEND_SYSTEM.md or AGENTS.md leaked restricted @import into dynamic context: {dynamic}"
+    );
+    assert!(
+        built.static_prefix.contains("ALLOWED_DOC_CONTENT"),
+        ".oms/SYSTEM.md non-restricted import should still expand"
+    );
+    assert!(
+        dynamic.contains("ALLOWED_DOC_CONTENT"),
+        ".oms/APPEND_SYSTEM.md and AGENTS.md non-restricted imports should still expand"
+    );
+    assert!(
+        built
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("SYSTEM.md") && warning.contains("restricted_paths")),
+        "expected SYSTEM.md restricted_paths warning, got: {:?}",
+        built.warnings
+    );
+    assert!(
+        built
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("APPEND_SYSTEM.md")
+                && warning.contains("restricted_paths")),
+        "expected APPEND_SYSTEM.md restricted_paths warning, got: {:?}",
+        built.warnings
+    );
+    assert!(
+        built
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("AGENTS.md") && warning.contains("restricted_paths")),
+        "expected AGENTS.md restricted_paths warning, got: {:?}",
+        built.warnings
+    );
+
+    // CLI append file inside workspace must also enforce restricted_paths on its `@import`s.
+    let cli_append = repo.join("docs/cli_append.md");
+    write_file(
+        &cli_append,
+        "CLI append.\n@../secrets/one.md\n@../private/four.md\n@../docs/allowed.md\n",
+    );
+    let built_cli = SystemPromptBuilder::new(ctx.clone())
+        .with_environment_facts(fixed_env())
+        .with_restricted_paths(restricted)
+        .with_cli_overrides(CliPromptOverrides {
+            append_system_prompt: Some(OverrideContent::LiteralFile(cli_append)),
+            ..CliPromptOverrides::default()
+        })
+        .build()
+        .expect("build with cli append and restricted paths");
+    let cli_dynamic = built_cli
+        .dynamic_project_context
+        .as_deref()
+        .expect("cli dynamic");
+    assert!(
+        !cli_dynamic.contains("SECRET_ONE_DO_NOT_LEAK")
+            && !cli_dynamic.contains("PRIVATE_FOUR_DO_NOT_LEAK"),
+        "CLI append leaked restricted @import: {cli_dynamic}"
+    );
+    assert!(cli_dynamic.contains("ALLOWED_DOC_CONTENT"));
+
+    // Restricting `.oms` itself (case-insensitively) skips `.oms/SYSTEM.md` and
+    // `.oms/APPEND_SYSTEM.md` unread with warnings.
+    let built_restricted_dot_oms = SystemPromptBuilder::new(ctx)
+        .with_environment_facts(fixed_env())
+        .with_restricted_paths(vec![".OMS".to_owned()])
+        .build()
+        .expect("build with .OMS restricted");
+    assert_eq!(
+        built_restricted_dot_oms.override_source,
+        SystemPromptOverrideSource::BundledDefault
+    );
+    assert!(
+        !built_restricted_dot_oms
+            .static_prefix
+            .contains("System override body.")
+    );
+    assert!(
+        !built_restricted_dot_oms
+            .dynamic_project_context
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Append override body.")
+    );
+    assert!(
+        built_restricted_dot_oms
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("restricted_paths")),
+        "expected warning when .oms overrides are restricted: {:?}",
+        built_restricted_dot_oms.warnings
+    );
+}

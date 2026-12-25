@@ -32,8 +32,10 @@ pub use self::{
     overrides::{
         CliPromptOverrides, DEFAULT_TITLE_SYSTEM_PROMPT, DiscoveredSystemOverride,
         ModelPromptOverride, OverrideContent, SystemPromptOverrideSource, TitleSystemPrompt,
-        compose_append_prompt, discover_append_system_prompt, discover_system_prompt_override,
-        discover_title_system_prompt, match_model_override,
+        compose_append_prompt, discover_append_system_prompt,
+        discover_append_system_prompt_with_restricted_paths, discover_system_prompt_override,
+        discover_system_prompt_override_with_restricted_paths, discover_title_system_prompt,
+        match_model_override,
     },
     personalities::{
         DEFAULT_PERSONALITY_SPEC, FRIENDLY_PERSONALITY_SPEC, PRAGMATIC_PERSONALITY_SPEC,
@@ -46,7 +48,7 @@ pub use self::{
     },
 };
 use self::{
-    overrides::{Block0Kind, resolve_append_prompt, resolve_block0_override},
+    overrides::{Block0Kind, OverrideImportPolicy, resolve_append_prompt, resolve_block0_override},
     render::{
         build_placed_messages, format_tools_inventory, render_dynamic_project_context,
         render_static_prefix,
@@ -54,8 +56,8 @@ use self::{
 };
 use crate::{
     context::{
-        ContextDiscoveryConfig, ContextFile, MAX_NESTED_AGENTS_MD, dedupe_contained_context_files,
-        discover_project_context,
+        ContextDiscoveryConfig, ContextFile, MAX_NESTED_AGENTS_MD, RestrictedPathMatcher,
+        dedupe_contained_context_files, discover_project_context,
     },
     error::ContextDiscoveryError,
     frontmatter::prompt_source_contains_content,
@@ -323,6 +325,14 @@ impl SystemPromptBuilder {
         self
     }
 
+    /// Skip unread any project context file, project prompt override (`.oms/SYSTEM.md`,
+    /// `.oms/APPEND_SYSTEM.md`, etc.), or direct/transitive `@import` target matching
+    /// `restricted_paths` (`R13`, `CS-48`).
+    pub fn with_restricted_paths(mut self, restricted_paths: Vec<String>) -> Self {
+        self.context_config.restricted_paths = restricted_paths;
+        self
+    }
+
     /// Add extra workspace root directories (multi-root workspace support).
     pub fn with_additional_workspace_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.additional_workspace_roots = roots;
@@ -379,11 +389,16 @@ impl SystemPromptBuilder {
 
         let mut warnings = Vec::new();
 
+        let import_policy = OverrideImportPolicy {
+            at_import_config: self.context_config.at_import_config,
+            restricted_paths: &self.context_config.restricted_paths,
+        };
+
         let user_append = resolve_append_prompt(
             &self.ctx,
             self.cli_overrides.append_system_prompt.as_ref(),
             self.max_file_bytes,
-            self.context_config.at_import_config,
+            import_policy,
             &mut warnings,
         )?;
         let composed_append =
@@ -411,7 +426,7 @@ impl SystemPromptBuilder {
             &self.model_overrides,
             self.model.as_deref(),
             self.max_file_bytes,
-            self.context_config.at_import_config,
+            import_policy,
             &mut warnings,
         )?;
 
@@ -531,7 +546,16 @@ fn load_all_workspace_contexts(
     let mut all_nested = BTreeSet::new();
 
     if let Some(files) = provided_files {
+        let restricted =
+            RestrictedPathMatcher::new(ctx.workspace_root(), &context_config.restricted_paths);
         for file in files {
+            if !restricted.is_empty() && restricted.is_restricted_path(&file.path) {
+                warnings.push(format!(
+                    "skipping context file `{}`: matches `restricted_paths`",
+                    file.display_path
+                ));
+                continue;
+            }
             if !context_config.exclude_agents_md
                 || !file
                     .path
