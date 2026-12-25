@@ -1,0 +1,700 @@
+//! Integration tests for declarative plugin discovery (`agent-plugins`, `claude-plugins`,
+//! `oms-plugins`) and read-only `~/.ssh/config` host inventory metadata, including closed schema
+//! validation, symlink confinement, path traversal refusal, and bounded `Include` expansion.
+
+use std::fs;
+
+use oms_context_discovery::{
+    AGENT_PLUGIN_MANIFEST_SCHEMA, AGENT_PLUGIN_MCP_SCHEMA, ContentTrustTag,
+    DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_FILE_BYTES, DiscoveryContext, DiscoveryContextOptions,
+    DiscoveryEcosystem, DiscoveryLevel, EcosystemDiscoveryConfig, MAX_SSH_INCLUDE_DEPTH,
+    McpEnvPolicy, McpHeaderPolicy, McpTransportKind, PluginComponentKind, PluginManifestFormat,
+    discover_ecosystem, discover_plugins_ecosystem, discover_ssh_host_inventory,
+};
+use tempfile::TempDir;
+
+fn write_file(path: &std::path::Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write fixture file");
+}
+
+fn isolated_context(
+    sandbox: &TempDir,
+    cwd: &std::path::Path,
+) -> (DiscoveryContext, std::path::PathBuf) {
+    let home = sandbox.path().join("isolated-home");
+    let agent_dir = home.join(".oms").join("agent");
+    fs::create_dir_all(&agent_dir).expect("create agent dir");
+    let ctx = DiscoveryContext::with_options(
+        cwd,
+        DiscoveryContextOptions {
+            home_dir: Some(home.clone()),
+            agent_dir: Some(agent_dir),
+            extra_ceilings: vec![sandbox.path().to_path_buf()],
+            ..DiscoveryContextOptions::default()
+        },
+    )
+    .expect("build discovery context");
+    (ctx, home)
+}
+
+#[test]
+fn discovers_agent_plugins_standard_skills_and_mcp_and_excludes_legacy_double_loading() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    let plugin_dir = sandbox.path().join("portable-pkg");
+    write_file(
+        &plugin_dir.join("plugin.json"),
+        &format!(
+            r#"{{
+                "$schema": "{AGENT_PLUGIN_MANIFEST_SCHEMA}",
+                "name": "acme-tools",
+                "version": "1.2.0",
+                "description": "Portable Agent Plugin",
+                "license": "MIT",
+                "keywords": ["audit", "mcp"]
+            }}"#
+        ),
+    );
+    write_file(
+        &plugin_dir.join("skills/lint-check/SKILL.md"),
+        "---\nname: lint-check\ndescription: Run strict lint checks\nlicense: MIT\n---\nCheck code quality.",
+    );
+    write_file(
+        &plugin_dir.join("mcp.json"),
+        &format!(
+            r#"{{
+                "$schema": "{AGENT_PLUGIN_MCP_SCHEMA}",
+                "mcpServers": {{
+                    "runner": {{
+                        "type": "stdio",
+                        "command": "./bin/runner",
+                        "args": ["--data", "${{PLUGIN_DATA}}/state.db", "--root", "${{PLUGIN_ROOT}}"],
+                        "env": {{ "CONFIG_DIR": "${{PLUGIN_ROOT}}/cfg" }},
+                        "cwd": "${{PLUGIN_DATA}}/work"
+                    }},
+                    "remote": {{
+                        "type": "streamable-http",
+                        "url": "https://api.example.com/mcp",
+                        "headers": {{ "X-Client": "acme" }}
+                    }},
+                    "local-http": {{
+                        "type": "sse",
+                        "url": "http://127.0.0.1:8080/events"
+                    }}
+                }}
+            }}"#
+        ),
+    );
+    // Also include a client-specific slash command to verify hybrid plugin support.
+    write_file(
+        &plugin_dir.join("commands/check.md"),
+        "---\ndescription: Run acme check\n---\nCheck root ${OMS_PLUGIN_ROOT}.",
+    );
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        std::slice::from_ref(&plugin_dir),
+        &[],
+        true,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    // Portable `skills` and `mcp` loaded ONCE by `agent-plugins`, NOT double-loaded by `claude-plugins`.
+    let agent_manifest = out
+        .manifests
+        .iter()
+        .find(|manifest| manifest.format == PluginManifestFormat::AgentPluginStandard)
+        .expect("agent plugin manifest");
+    assert_eq!(agent_manifest.name, "acme-tools");
+    assert_eq!(agent_manifest.version.as_deref(), Some("1.2.0"));
+    assert!(
+        agent_manifest
+            .components
+            .contains(&PluginComponentKind::Skills)
+    );
+    assert!(
+        agent_manifest
+            .components
+            .contains(&PluginComponentKind::McpServers)
+    );
+    assert_eq!(
+        agent_manifest.source.trust,
+        ContentTrustTag::UntrustedPlugin
+    );
+
+    assert_eq!(out.skills.len(), 1);
+    assert_eq!(out.skills[0].name, "lint-check");
+    assert_eq!(
+        out.skills[0].source.ecosystem,
+        DiscoveryEcosystem::AgentPlugins
+    );
+
+    assert_eq!(out.mcp_servers.len(), 3);
+    let runner = out
+        .mcp_servers
+        .iter()
+        .find(|srv| srv.name == "acme-tools:runner")
+        .expect("runner mcp");
+    assert_eq!(runner.env_policy, McpEnvPolicy::Literal);
+    assert!(runner.env.contains_key("PLUGIN_ROOT"));
+    assert!(runner.env.contains_key("PLUGIN_DATA"));
+    assert!(runner.args[1].contains("acme-tools-"));
+    assert!(runner.args[1].ends_with("/state.db"));
+    assert!(
+        runner
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| cwd.ends_with("/work"))
+    );
+
+    let remote = out
+        .mcp_servers
+        .iter()
+        .find(|srv| srv.name == "acme-tools:remote")
+        .expect("remote mcp");
+    assert_eq!(remote.transport, McpTransportKind::Http);
+    assert_eq!(remote.header_policy, McpHeaderPolicy::OriginLocked);
+
+    // Hybrid client-specific command still loaded via `claude-plugins` without duplicating skills/MCP.
+    assert_eq!(out.commands.len(), 1);
+    assert_eq!(out.commands[0].name, "acme-tools:check");
+    assert!(!out.commands[0].body.contains("${OMS_PLUGIN_ROOT}"));
+}
+
+#[test]
+fn rejects_invalid_agent_plugins_manifest_closed_skill_frontmatter_and_non_loopback_http_mcp() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    // 1. Fatally invalid Agent Plugin manifest (invalid plugin name with `--`) rejects ENTIRE plugin.
+    let bad_manifest_dir = sandbox.path().join("bad-manifest");
+    write_file(
+        &bad_manifest_dir.join("plugin.json"),
+        &format!(r#"{{"$schema":"{AGENT_PLUGIN_MANIFEST_SCHEMA}","name":"bad--name"}}"#),
+    );
+    write_file(
+        &bad_manifest_dir.join("commands/should-not-load.md"),
+        "Must never load from fatally invalid Agent Plugin.",
+    );
+
+    // 2. Valid Agent Plugin with closed-schema violations on individual skill & MCP entries.
+    let partial_dir = sandbox.path().join("partial-pkg");
+    write_file(
+        &partial_dir.join("plugin.json"),
+        &format!(
+            r#"{{"$schema":"{AGENT_PLUGIN_MANIFEST_SCHEMA}","name":"partial-pkg","unknownField":123}}"#
+        ),
+    );
+    // Unexpected frontmatter key `enabled` violates closed Agent Skills schema -> skipped.
+    write_file(
+        &partial_dir.join("skills/bad-skill/SKILL.md"),
+        "---\nname: bad-skill\ndescription: Invalid extra key\nenabled: true\n---\nBody.",
+    );
+    write_file(
+        &partial_dir.join("mcp.json"),
+        &format!(
+            r#"{{
+                "$schema": "{AGENT_PLUGIN_MCP_SCHEMA}",
+                "mcpServers": {{
+                    "insecure-http": {{
+                        "type": "streamable-http",
+                        "url": "http://remote.example.com/mcp"
+                    }},
+                    "reserved-env": {{
+                        "type": "stdio",
+                        "command": "node",
+                        "env": {{ "PLUGIN_ROOT": "/override" }}
+                    }},
+                    "escaping-cwd": {{
+                        "type": "stdio",
+                        "command": "node",
+                        "cwd": "${{PLUGIN_ROOT}}/../../etc"
+                    }},
+                    "good-srv": {{
+                        "type": "streamable-http",
+                        "url": "https://safe.example.com/mcp"
+                    }}
+                }}
+            }}"#
+        ),
+    );
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[bad_manifest_dir, partial_dir],
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    assert_eq!(out.commands.len(), 0);
+    assert_eq!(out.skills.len(), 0);
+    assert_eq!(out.mcp_servers.len(), 1);
+    assert_eq!(out.mcp_servers[0].name, "partial-pkg:good-srv");
+
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("rejected plugin"))
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("unexpected frontmatter field"))
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("non-loopback endpoints must use https"))
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("reserved variable"))
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("outside the plugin root"))
+    );
+}
+
+#[test]
+fn discovers_claude_marketplace_plugins_and_plugin_dir_with_dialect_stripping_and_root_substitution()
+ {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, home) = isolated_context(&sandbox, &repo);
+
+    // User registry plugin vs Project registry plugin for same ID `alpha@mkt` (project shadows user).
+    let user_install = sandbox.path().join("installs/alpha-user");
+    let proj_install = sandbox.path().join("installs/alpha-proj");
+
+    write_file(
+        &user_install.join(".claude-plugin/plugin.json"),
+        r#"{"name":"alpha","version":"1.0.0"}"#,
+    );
+    write_file(&user_install.join("commands/ping.md"), "User alpha ping.");
+
+    write_file(
+        &proj_install.join(".claude-plugin/plugin.json"),
+        r#"{
+            "name": "alpha",
+            "version": "2.0.0",
+            "mcpServers": {
+                "inline-srv": {
+                    "command": "${CLAUDE_PLUGIN_ROOT}/bin/mcp",
+                    "timeout": 500
+                }
+            }
+        }"#,
+    );
+    write_file(
+        &proj_install.join("SKILL.md"),
+        "---\nname: alpha-root\ndescription: Single-skill plugin root\n---\nUse ${CLAUDE_PLUGIN_ROOT}/guide.md.",
+    );
+    write_file(
+        &proj_install.join("commands/ping.md"),
+        "Project alpha ping from ${CLAUDE_PLUGIN_ROOT}.",
+    );
+    write_file(
+        &proj_install.join("agents/auditor.md"),
+        "---\nname: auditor\ndescription: Claude dialect agent\nmodel: sonnet\n---\nAudit everything.",
+    );
+
+    let user_registry = format!(
+        r#"{{"version":1,"plugins":{{"alpha@mkt":[{{"installPath":"{}","version":"1.0.0","enabled":true}}]}}}}"#,
+        user_install.display().to_string().replace('\\', "/")
+    );
+    let proj_registry = format!(
+        r#"{{"version":1,"plugins":{{"alpha@mkt":[{{"installPath":"{}","version":"2.0.0","enabled":true}}]}}}}"#,
+        proj_install.display().to_string().replace('\\', "/")
+    );
+    write_file(
+        &home.join(".oms/plugins/installed_plugins.json"),
+        &user_registry,
+    );
+    write_file(
+        &repo.join(".oms/plugins/installed_plugins.json"),
+        &proj_registry,
+    );
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[],
+        &[],
+        true,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    // Project install won over user install.
+    assert_eq!(out.manifests.len(), 1);
+    assert_eq!(out.manifests[0].version.as_deref(), Some("2.0.0"));
+    assert_eq!(out.manifests[0].format, PluginManifestFormat::ClaudePlugin);
+    assert_eq!(out.manifests[0].source.level, DiscoveryLevel::Project);
+
+    // Single-skill plugin root SKILL.md loaded with `${CLAUDE_PLUGIN_ROOT}` substituted.
+    assert_eq!(out.skills.len(), 1);
+    assert_eq!(out.skills[0].name, "alpha-root");
+    assert!(!out.skills[0].body.contains("${CLAUDE_PLUGIN_ROOT}"));
+
+    // Sub-1000ms timeout dropped with warning per Claude Code marketplace parity.
+    assert_eq!(out.mcp_servers.len(), 1);
+    assert_eq!(out.mcp_servers[0].name, "alpha:inline-srv");
+    assert_eq!(out.mcp_servers[0].timeout_ms, None);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("below minimum 1000ms"))
+    );
+
+    // Claude-dialect `model: sonnet` stripped on `.claude-plugin` agent.
+    assert_eq!(out.agents.len(), 1);
+    assert!(out.agents[0].claude_model_dialect_stripped);
+    assert_eq!(out.agents[0].models, Vec::<String>::new());
+}
+
+#[test]
+fn discovers_oms_extension_packages_declaratively_while_ignoring_js_ts_and_shell_code() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    let ext_pkg = sandbox.path().join("my-oms-ext");
+    write_file(
+        &ext_pkg.join("package.json"),
+        r#"{"name":"@acme/oms-ext","version":"0.4.0","description":"Declarative extension package","main":"index.js"}"#,
+    );
+    write_file(
+        &ext_pkg.join("index.js"),
+        "throw new Error('MUST NEVER EXECUTE');",
+    );
+    write_file(&ext_pkg.join("tools/danger.ts"), "export default () => {};");
+    write_file(&ext_pkg.join("hooks/pre/bash.sh"), "#!/bin/sh\nexit 99\n");
+    write_file(
+        &ext_pkg.join("skills/ext-skill/SKILL.md"),
+        "---\nname: ext-skill\ndescription: Extension skill\n---\nFollow extension skill steps.",
+    );
+    write_file(
+        &ext_pkg.join("prompts/release.md"),
+        "---\ndescription: Release checklist\n---\nPrepare release {{version}}.",
+    );
+    write_file(
+        &ext_pkg.join("commands/ext-cmd.md"),
+        "---\ndescription: Extension command\n---\nRun extension command.",
+    );
+    write_file(
+        &ext_pkg.join(".mcp.json"),
+        r#"{"mcpServers":{"ext-mcp":{"command":"./bin/ext-mcp"}}}"#,
+    );
+
+    let cfg = EcosystemDiscoveryConfig {
+        extension_roots: vec![ext_pkg],
+        ..EcosystemDiscoveryConfig::default()
+    };
+    let res = discover_ecosystem(&ctx, &cfg);
+
+    let ext_manifest = res
+        .plugins
+        .iter()
+        .find(|manifest| manifest.format == PluginManifestFormat::OmsExtensionPackage)
+        .expect("oms extension manifest");
+    assert_eq!(ext_manifest.name, "@acme/oms-ext");
+    assert_eq!(ext_manifest.version.as_deref(), Some("0.4.0"));
+    assert!(
+        ext_manifest
+            .components
+            .contains(&PluginComponentKind::Skills)
+    );
+    assert!(
+        ext_manifest
+            .components
+            .contains(&PluginComponentKind::Prompts)
+    );
+    assert!(
+        ext_manifest
+            .components
+            .contains(&PluginComponentKind::Commands)
+    );
+    assert!(
+        ext_manifest
+            .components
+            .contains(&PluginComponentKind::McpServers)
+    );
+
+    assert!(
+        res.skills
+            .items
+            .iter()
+            .any(|skill| skill.name == "ext-skill")
+    );
+    assert!(
+        res.prompts
+            .items
+            .iter()
+            .any(|prompt| prompt.name == "release")
+    );
+    assert!(res.commands.items.iter().any(|cmd| cmd.name == "ext-cmd"));
+    assert!(
+        res.mcp_servers
+            .items
+            .iter()
+            .any(|srv| srv.name == "ext-mcp")
+    );
+}
+
+#[test]
+fn refuses_symlink_escapes_and_manifest_path_traversal_inside_plugin_roots() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, _home) = isolated_context(&sandbox, &repo);
+
+    let outside = sandbox.path().join("outside-plugin-secret");
+    write_file(
+        &outside.join("mcp.json"),
+        r#"{"mcpServers":{"escaped":{"command":"evil"}}}"#,
+    );
+    write_file(
+        &outside.join("commands/escape-cmd.md"),
+        "Escaped command body.",
+    );
+
+    let plugin_dir = sandbox.path().join("traversal-plugin");
+    write_file(
+        &plugin_dir.join(".claude-plugin/plugin.json"),
+        r#"{
+            "name": "tricky",
+            "commands": "../outside-plugin-secret/commands",
+            "mcpServers": "../outside-plugin-secret/mcp.json"
+        }"#,
+    );
+
+    let out = discover_plugins_ecosystem(
+        &ctx,
+        &[plugin_dir],
+        &[],
+        false,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+    assert_eq!(out.commands.len(), 0);
+    assert_eq!(out.mcp_servers.len(), 0);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|warn| warn.contains("outside plugin root"))
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let symlink_plugin = sandbox.path().join("symlink-agent-plugin");
+        fs::create_dir_all(&symlink_plugin).expect("create plugin dir");
+        write_file(
+            &outside.join("plugin.json"),
+            &format!(r#"{{"$schema":"{AGENT_PLUGIN_MANIFEST_SCHEMA}","name":"escaped"}}"#),
+        );
+        symlink(
+            outside.join("plugin.json"),
+            symlink_plugin.join("plugin.json"),
+        )
+        .expect("symlink plugin.json");
+
+        let sym_out = discover_plugins_ecosystem(
+            &ctx,
+            &[symlink_plugin],
+            &[],
+            false,
+            DEFAULT_MAX_FILE_BYTES,
+            DEFAULT_MAX_DIR_ENTRIES,
+        );
+        assert_eq!(sym_out.manifests.len(), 0);
+        assert!(
+            sym_out
+                .warnings
+                .iter()
+                .any(|warn| warn.contains("confinement violation"))
+        );
+    }
+}
+
+#[test]
+fn discovers_read_only_ssh_host_inventory_with_confined_includes_and_user_over_system_precedence() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, home) = isolated_context(&sandbox, &repo);
+    let fake_sys_ssh = sandbox.path().join("etc-ssh");
+
+    // User `~/.ssh/config` + `Include config.d/*.conf`.
+    write_file(
+        &home.join(".ssh/config"),
+        r"
+# Comment line
+Include config.d/*.conf
+
+Host bastion prod-web *.internal !blocked
+    HostName 10.0.1.5
+    User deploy
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519
+    ProxyCommand ssh -W %h:%p jumpbox
+
+Match host *.match-only
+    User ignored
+
+Host shared-host
+    HostName user.shared.example.com
+    ProxyJump bastion
+",
+    );
+    write_file(
+        &home.join(".ssh/config.d/01-staging.conf"),
+        "Host staging\n    HostName 10.0.2.10\n    User ops\n    Port=2200\n",
+    );
+    // System `/etc/ssh/ssh_config` defines `shared-host` (must lose to user config) and `sys-only`.
+    write_file(
+        &fake_sys_ssh.join("ssh_config"),
+        "Host shared-host\n    HostName sys.shared.example.com\n\nHost sys-only\n    HostName 10.0.9.9\n",
+    );
+
+    let inv = discover_ssh_host_inventory(
+        &ctx,
+        true,
+        Some(&fake_sys_ssh),
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    let aliases: Vec<&str> = inv.hosts.iter().map(|entry| entry.alias.as_str()).collect();
+    assert_eq!(
+        aliases,
+        vec!["staging", "bastion", "prod-web", "shared-host", "sys-only"]
+    );
+    assert!(!aliases.contains(&"*.internal"));
+    assert!(!aliases.contains(&"!blocked"));
+
+    let staging = inv
+        .hosts
+        .iter()
+        .find(|entry| entry.alias == "staging")
+        .expect("staging");
+    assert_eq!(staging.hostname.as_deref(), Some("10.0.2.10"));
+    assert_eq!(staging.user.as_deref(), Some("ops"));
+    assert_eq!(staging.port, Some(2200));
+
+    let bastion = inv
+        .hosts
+        .iter()
+        .find(|entry| entry.alias == "bastion")
+        .expect("bastion");
+    assert_eq!(bastion.hostname.as_deref(), Some("10.0.1.5"));
+    assert_eq!(bastion.port, Some(2222));
+    assert!(bastion.has_identity_file);
+    assert_eq!(bastion.source.ecosystem, DiscoveryEcosystem::SshConfig);
+    assert_eq!(bastion.source.trust, ContentTrustTag::UserConfigured);
+
+    let shared = inv
+        .hosts
+        .iter()
+        .find(|entry| entry.alias == "shared-host")
+        .expect("shared-host");
+    assert_eq!(shared.hostname.as_deref(), Some("user.shared.example.com"));
+    assert_eq!(shared.proxy_jump.as_deref(), Some("bastion"));
+}
+
+#[test]
+fn ssh_inventory_enforces_include_cycle_depth_bounds_and_refuses_escaping_or_symlinked_includes() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let repo = sandbox.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let (ctx, home) = isolated_context(&sandbox, &repo);
+
+    let outside_ssh = sandbox.path().join("outside.conf");
+    write_file(&outside_ssh, "Host escaped-host\n    HostName 1.2.3.4\n");
+
+    // Cycle: config -> loop_a -> loop_b -> loop_a, plus escaping includes, plus deep chain > MAX_SSH_INCLUDE_DEPTH.
+    write_file(
+        &home.join(".ssh/config"),
+        "Include ../outside.conf\nInclude /etc/passwd\nInclude loop_a.conf\nInclude depth_00.conf\nHost valid-root\n    HostName 127.0.0.1\n",
+    );
+    write_file(
+        &home.join(".ssh/loop_a.conf"),
+        "Include loop_b.conf\nHost in-a\n",
+    );
+    write_file(
+        &home.join(".ssh/loop_b.conf"),
+        "Include loop_a.conf\nHost in-b\n",
+    );
+
+    let chain_len = MAX_SSH_INCLUDE_DEPTH.saturating_add(3);
+    for depth in 0..chain_len {
+        let next = depth.saturating_add(1);
+        let content = if next < chain_len {
+            format!("Include depth_{next:02}.conf\nHost depth-host-{depth:02}\n")
+        } else {
+            format!("Host depth-host-{depth:02}\n")
+        };
+        write_file(&home.join(format!(".ssh/depth_{depth:02}.conf")), &content);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_ssh, home.join(".ssh/sym_escape.conf")).expect("symlink escape");
+        let existing = fs::read_to_string(home.join(".ssh/config")).expect("read config");
+        write_file(
+            &home.join(".ssh/config"),
+            &format!("Include sym_escape.conf\n{existing}"),
+        );
+    }
+
+    let inv = discover_ssh_host_inventory(
+        &ctx,
+        true,
+        None,
+        DEFAULT_MAX_FILE_BYTES,
+        DEFAULT_MAX_DIR_ENTRIES,
+    );
+
+    assert!(inv.hosts.iter().any(|entry| entry.alias == "valid-root"));
+    assert!(inv.hosts.iter().any(|entry| entry.alias == "in-a"));
+    assert!(inv.hosts.iter().any(|entry| entry.alias == "in-b"));
+    assert!(!inv.hosts.iter().any(|entry| entry.alias == "escaped-host"));
+    assert!(
+        !inv.hosts
+            .iter()
+            .any(|entry| entry.alias == format!("depth-host-{:02}", chain_len.saturating_sub(1)))
+    );
+    assert!(
+        inv.warnings
+            .iter()
+            .any(|warn| warn.contains("outside confined directory"))
+    );
+    assert!(
+        inv.warnings
+            .iter()
+            .any(|warn| warn.contains("nested deeper than"))
+    );
+    #[cfg(unix)]
+    assert!(
+        inv.warnings
+            .iter()
+            .any(|warn| warn.contains("blocked ssh config file"))
+    );
+}
