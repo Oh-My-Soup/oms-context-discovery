@@ -322,18 +322,17 @@ fn normalize_absolute_path(path: &Path) -> Option<NormalizedAbsPath> {
     }
 
     #[cfg(target_os = "macos")]
-    let segments = strip_macos_system_links(segments);
+    let segments = strip_macos_system_links(&segments);
 
     Some(NormalizedAbsPath { root_key, segments })
 }
 
-#[cfg(target_os = "macos")]
-fn strip_macos_system_links(segments: Vec<String>) -> Vec<String> {
+#[cfg(any(target_os = "macos", test))]
+fn strip_macos_system_links(segments: &[String]) -> Vec<String> {
     const DATA_VOLUME: [&str; 3] = ["System", "Volumes", "Data"];
     const PRIVATE_FOLDERS: [&str; 3] = ["etc", "tmp", "var"];
 
-    let slice = segments.as_slice();
-    let after_data = match slice.split_at_checked(DATA_VOLUME.len()) {
+    let after_data = match segments.split_at_checked(DATA_VOLUME.len()) {
         Some((head, tail))
             if head
                 .iter()
@@ -342,7 +341,7 @@ fn strip_macos_system_links(segments: Vec<String>) -> Vec<String> {
         {
             tail
         }
-        _ => slice,
+        _ => segments,
     };
     let after_private = match after_data {
         [first, rest @ ..]
@@ -411,5 +410,23 @@ mod tests {
                 "expected `{bad}` to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn macos_system_links_strip_data_volume_and_private_prefixes() {
+        let input: Vec<String> = ["System", "Volumes", "Data", "private", "var", "repo"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(strip_macos_system_links(&input), vec!["var", "repo"]);
+
+        let plain: Vec<String> = ["private", "other", "repo"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            strip_macos_system_links(&plain),
+            vec!["private", "other", "repo"]
+        );
     }
 }
