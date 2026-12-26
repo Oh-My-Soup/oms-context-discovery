@@ -1,14 +1,17 @@
 //! `oms-context-discovery` — Project context discovery, recursive `@import` expansion,
 //! `SKILL.md` skills & confined `skill://` URI resolution, declarative Markdown slash commands,
-//! rules discovery/bucketing & confined `rule://` URI resolution, and modular system prompt
-//! construction for OMS (`[P0-10, P0-11, P0-12, P0-13]`).
+//! rules discovery/bucketing & confined `rule://` URI resolution, modular system prompt
+//! construction, declarative multi-ecosystem discovery, and `/prompts:<name>` reusable prompt
+//! templates.
 //!
 //! # Security & Engineering Guarantees
 //! - `#![forbid(unsafe_code)]` across the entire crate (`CS-15`, `CS-64`).
 //! - Ancestor walk-up stops strictly at VCS repository root (`.git` / `.jj`) and NEVER escapes
 //!   into `$HOME` or temporary roots (`CS-48`, `CS-49`).
 //! - All filesystem reads go through `oms-platform-fs-safe` symlink-safe directory handles.
-//! - Declarative Markdown slash commands ONLY — zero executable code (`R16`).
+//! - Declarative Markdown & manifest descriptors ONLY — zero executable JS/TS/shell (`R16`).
+//! - Explicit provenance (`DiscoverySource`), `R13` untrusted-content tagging, and secret
+//!   redaction in `Debug`/`Display` and declarative settings (`CS-54`, `R19`).
 //! - Explicit bounds on recursion depth, expansion counts, directory listings, file sizes, and
 //!   total expanded byte budgets (`CS-37`).
 
@@ -17,10 +20,12 @@
 
 pub mod commands;
 pub mod context;
+pub mod ecosystem;
 pub mod error;
 pub mod frontmatter;
 pub mod fs_utils;
 pub mod prompt;
+pub mod prompts;
 pub mod rules;
 pub mod skills;
 
@@ -38,6 +43,24 @@ pub use context::{
     DEFAULT_NESTED_AGENTS_MAX_ENTRIES, MAX_NESTED_AGENTS_MD, ProjectContextDiscovery,
     RestrictedPathMatcher, dedupe_contained_context_files, discover_nested_agents_md,
     discover_project_context, expand_at_imports, expand_at_imports_with_restricted_paths,
+};
+pub use ecosystem::{
+    AGENT_PLUGIN_MANIFEST_SCHEMA, AGENT_PLUGIN_MCP_SCHEMA, ClaudeEcosystemOutput,
+    CodexEcosystemOutput, ContentTrustTag, DeclarativeSettingsDescriptor,
+    DiscoveredAgentDescriptor, DiscoveredCommandEntry, DiscoveredInstruction, DiscoveredSkillEntry,
+    DiscoveryEcosystem, DiscoverySource, EcosystemDiscoveryConfig, EcosystemDiscoveryResult,
+    MAX_ECOSYSTEM_AGENTS, MAX_ECOSYSTEM_COMMANDS, MAX_ECOSYSTEM_INSTRUCTIONS,
+    MAX_ECOSYSTEM_MCP_SERVERS, MAX_ECOSYSTEM_PLUGINS, MAX_ECOSYSTEM_SETTINGS, MAX_ECOSYSTEM_SKILLS,
+    MAX_PLUGIN_ROOTS, MAX_SSH_HOSTS, MAX_SSH_INCLUDE_DEPTH, MAX_SSH_INCLUDE_FILES,
+    McpAuthDescriptor, McpAuthKind, McpEnvPolicy, McpHeaderPolicy, McpOAuthDescriptor,
+    McpServerDescriptor, McpTransportKind, OpencodeEcosystemOutput, PluginComponentKind,
+    PluginManifestDescriptor, PluginManifestFormat, PluginsEcosystemOutput, PrecedenceOrder,
+    PrecedenceResolution, REDACTED_SECRET_SENTINEL, ShadowedItem, SshHostInventoryEntry,
+    SshInventoryResult, UntrustedContentFrame, discover_claude_ecosystem, discover_codex_ecosystem,
+    discover_ecosystem, discover_opencode_ecosystem, discover_plugins_ecosystem,
+    discover_ssh_host_inventory, is_same_mcp_connection, is_sensitive_key, redact_json_value,
+    redact_url_for_display, resolve_by_precedence, resolve_mcp_servers_by_precedence,
+    tag_untrusted_content,
 };
 pub use error::ContextDiscoveryError;
 pub use frontmatter::{FrontmatterValue, ParsedDocument, parse_frontmatter};
@@ -59,6 +82,18 @@ pub use prompt::{
     discover_title_system_prompt_with_restricted_paths, format_bytes, format_millicores,
     format_unix_secs_utc, match_model_override, parse_linux_meminfo_total_bytes,
     read_cgroup_limits_from_root, resolve_personality_block,
+};
+pub use prompts::{
+    DEFAULT_MAX_EXPANDED_PROMPT_BYTES, ExpandedPromptTemplate, MAX_DISCOVERED_PROMPT_TEMPLATES,
+    MAX_EXPANDED_PROMPT_BYTES, MAX_FUZZY_PROMPT_RESULTS, MAX_PROMPT_NAMED_VARS,
+    MAX_PROMPT_POSITIONAL_ARGS, MAX_SINGLE_PROMPT_ARG_BYTES, PROMPT_INVOCATION_PREFIX,
+    ParsedPromptInvocation, PromptCommandIntent, PromptExpandConfig, PromptExpansionArgs,
+    PromptTemplate, PromptTemplateDiscoveryConfig, PromptTemplateDiscoveryResult,
+    PromptTemplateFilter, PromptTemplateMatch, PromptTemplateSource, PromptTemplateVariable,
+    discover_prompt_templates, expand_prompt_template_invocation, extract_template_variables,
+    find_prompt_template, fuzzy_search_prompt_templates, list_prompt_templates,
+    parse_prompt_arguments, parse_prompt_command_intent, parse_prompt_template_invocation,
+    render_prompt_template, render_prompt_template_with_args,
 };
 pub use rules::{
     BUILTIN_DEFAULTS_PROVIDER_ID, BUILTIN_RULE_SOURCES, BucketRulesOptions, BuiltinRuleSource,

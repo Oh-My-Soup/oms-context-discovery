@@ -2,12 +2,14 @@
 //! path normalization (`CS-48`, `CS-49`, `CS-37`).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use oms_platform_fs_safe::{
-    ConfinedRoot, DirEntryInfo, EntryKind, FsSafeError, SafeDir, validate_relative_path,
+    ConfinedRoot, DirEntryInfo, EntryKind, FsSafeError, MAX_PATH_DEPTH, SafeDir, WalkConfig,
+    WalkEntry, WalkLimitReason, WalkReport, glob_match, validate_relative_path, walk_confined,
 };
 use oms_platform_user::{canonicalize, home_dir};
 use serde::{Deserialize, Serialize};
@@ -287,7 +289,7 @@ fn insert_ceiling(ceilings: &mut BTreeSet<PathBuf>, path: &Path) {
 
 /// Normalize a path for cross-platform equality comparisons (lowercasing on Windows, resolving
 /// `.` segments lexically).
-fn normalize_comparison_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_comparison_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         if component != Component::CurDir {
@@ -393,6 +395,263 @@ pub(crate) fn list_confined_subdir(
     }
 }
 
+/// Maximum raw entries listed per directory during handle-relative subdirectory walks (`CS-37`).
+const MAX_SUBDIR_WALK_ENTRIES_PER_DIR: usize = 100_000;
+
+/// Maximum scanned entries budget during handle-relative subdirectory walks (`CS-37`).
+const MAX_SUBDIR_WALK_SCAN_BUDGET: usize = 200_000;
+
+/// A pinned confined directory represented by an open [`SafeDir`] handle plus an optional
+/// verified relative subdirectory prefix beneath that handle (`CS-48`, `CS-85`).
+///
+/// Every read, stat, directory listing, and recursive walk resolves strictly through the pinned
+/// handle using the relative prefix so intermediate path components are re-verified atomically by
+/// the OS kernel without ever reopening a subpath by pathname via [`SafeDir::open`].
+pub(crate) struct ConfinedDir {
+    anchor: Arc<SafeDir>,
+    prefix: String,
+}
+
+/// Borrowed view of a confined directory handle plus an optional relative subdirectory prefix.
+#[derive(Clone, Copy)]
+pub(crate) struct ConfinedDirRef<'a> {
+    anchor: &'a SafeDir,
+    prefix: &'a str,
+}
+
+impl<'a> From<&'a SafeDir> for ConfinedDirRef<'a> {
+    fn from(anchor: &'a SafeDir) -> Self {
+        Self { anchor, prefix: "" }
+    }
+}
+
+impl ConfinedDir {
+    pub(crate) fn from_safe_dir(anchor: SafeDir) -> Self {
+        Self {
+            anchor: Arc::new(anchor),
+            prefix: String::new(),
+        }
+    }
+
+    pub(crate) fn from_anchor_subdir(anchor: SafeDir, prefix: String) -> Self {
+        Self {
+            anchor: Arc::new(anchor),
+            prefix,
+        }
+    }
+
+    pub(crate) fn from_shared_anchor_subdir(anchor: Arc<SafeDir>, prefix: String) -> Self {
+        Self { anchor, prefix }
+    }
+
+    pub(crate) fn as_ref(&self) -> ConfinedDirRef<'_> {
+        ConfinedDirRef {
+            anchor: self.anchor.as_ref(),
+            prefix: self.prefix.as_str(),
+        }
+    }
+}
+
+impl ConfinedDirRef<'_> {
+    fn resolve(&self, rel: &str) -> String {
+        join_rel_path(self.prefix, rel)
+    }
+
+    pub(crate) fn read_utf8(self, rel_path: &str, max_bytes: usize) -> SafeTextRead {
+        let resolved = self.resolve(rel_path);
+        read_confined_utf8(self.anchor, &resolved, max_bytes)
+    }
+
+    pub(crate) fn list_subdir(
+        self,
+        rel_dir: &str,
+        max_entries: usize,
+    ) -> Result<Option<(Vec<DirEntryInfo>, bool)>, String> {
+        let resolved = self.resolve(rel_dir);
+        list_confined_subdir(self.anchor, &resolved, max_entries)
+    }
+
+    pub(crate) fn stat_entry(self, rel_path: &str) -> Result<DirEntryInfo, FsSafeError> {
+        let resolved = self.resolve(rel_path);
+        self.anchor.stat_entry(&resolved)
+    }
+
+    pub(crate) fn walk_subdir(
+        self,
+        rel_dir: &str,
+        walk_config: &WalkConfig,
+    ) -> Result<Option<WalkReport>, String> {
+        let resolved = self.resolve(rel_dir);
+        walk_confined_subdir(self.anchor, &resolved, walk_config)
+    }
+}
+
+struct SubdirWalkFrame {
+    sub_rel: String,
+    depth: usize,
+    pending: VecDeque<DirEntryInfo>,
+    dir_truncated: bool,
+}
+
+/// Recursively walk relative subdirectory `rel_dir` strictly beneath `safe_anchor` without ever
+/// reopening `rel_dir` by pathname.
+///
+/// Every intermediate and nested directory listing runs through `safe_anchor`'s open directory
+/// handle via [`SafeDir::list_dir_page_bounded`] so intermediate components are atomically
+/// re-verified without following symlinks (`CS-48`, `CS-85`). Returns `Ok(None)` if `rel_dir`
+/// does not exist or is not a directory, or `Err(reason)` if a symlink or confinement violation
+/// blocks traversal.
+pub(crate) fn walk_confined_subdir(
+    safe_anchor: &SafeDir,
+    rel_dir: &str,
+    walk_config: &WalkConfig,
+) -> Result<Option<WalkReport>, String> {
+    if rel_dir.is_empty() {
+        return walk_confined(safe_anchor, walk_config)
+            .map(Some)
+            .map_err(|error| error.to_string());
+    }
+    if walk_config.follow_symlinks {
+        return Err(FsSafeError::SymlinkBlocked {
+            path: rel_dir.to_owned(),
+        }
+        .to_string());
+    }
+
+    let base_parts = validate_relative_path(rel_dir).map_err(|error| error.to_string())?;
+    let base_rel = base_parts.join("/");
+    let effective_max_depth = walk_config.max_depth.min(MAX_PATH_DEPTH);
+    let scan_budget = walk_config
+        .max_entries
+        .saturating_mul(16)
+        .clamp(1_024, MAX_SUBDIR_WALK_SCAN_BUDGET);
+
+    if effective_max_depth == 0 {
+        return match safe_anchor.list_dir_page_bounded(&base_rel, 1) {
+            Ok(page) => {
+                let has_children = page.truncated || !page.entries.is_empty();
+                Ok(Some(WalkReport {
+                    entries: Vec::new(),
+                    truncated: has_children,
+                    limit_reason: has_children.then_some(WalkLimitReason::MaxDepth),
+                    problems: Vec::new(),
+                    omitted_problems: 0,
+                }))
+            }
+            Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+    }
+
+    let initial_limit = scan_budget.min(MAX_SUBDIR_WALK_ENTRIES_PER_DIR);
+    let root_page = match safe_anchor.list_dir_page_bounded(&base_rel, initial_limit) {
+        Ok(page) => page,
+        Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+
+    let mut stack = vec![SubdirWalkFrame {
+        sub_rel: String::new(),
+        depth: 0,
+        pending: VecDeque::from(root_page.entries),
+        dir_truncated: root_page.truncated,
+    }];
+    let mut entries = Vec::with_capacity(walk_config.max_entries.min(256));
+    let mut scanned_count: usize = 0;
+    let mut truncated = false;
+    let mut limit_reason: Option<WalkLimitReason> = None;
+
+    'walk: while let Some(frame) = stack.last_mut() {
+        let Some(raw) = frame.pending.pop_front() else {
+            if let Some(popped) = stack.pop() {
+                if popped.dir_truncated {
+                    truncated = true;
+                    if scanned_count >= scan_budget {
+                        limit_reason = Some(WalkLimitReason::MaxScannedEntries);
+                        break 'walk;
+                    }
+                    limit_reason.get_or_insert(WalkLimitReason::MaxScannedEntries);
+                }
+            }
+            continue;
+        };
+
+        scanned_count = scanned_count.saturating_add(1);
+        if scanned_count > scan_budget {
+            truncated = true;
+            limit_reason = Some(WalkLimitReason::MaxScannedEntries);
+            break 'walk;
+        }
+
+        if !walk_config.include_hidden && raw.name.starts_with('.') {
+            continue;
+        }
+        if walk_config.respect_gitignore_names && raw.name == ".git" {
+            continue;
+        }
+
+        let rel_path = join_rel_path(&frame.sub_rel, &raw.name);
+        if !walk_config.exclude_patterns.is_empty()
+            && walk_config
+                .exclude_patterns
+                .iter()
+                .any(|pattern| glob_match(pattern, &rel_path) || glob_match(pattern, &raw.name))
+        {
+            continue;
+        }
+
+        if entries.len() >= walk_config.max_entries {
+            truncated = true;
+            limit_reason = Some(WalkLimitReason::MaxEntries);
+            break 'walk;
+        }
+
+        let is_dir = raw.kind == EntryKind::Directory;
+        let child_depth = frame.depth.saturating_add(1);
+        entries.push(WalkEntry {
+            rel_path: rel_path.clone(),
+            file_type: raw.kind,
+            byte_len: if raw.kind == EntryKind::File {
+                raw.size_bytes.unwrap_or(0)
+            } else {
+                0
+            },
+            modified_unix_secs: None,
+        });
+
+        if is_dir {
+            if child_depth >= effective_max_depth {
+                truncated = true;
+                limit_reason.get_or_insert(WalkLimitReason::MaxDepth);
+                continue;
+            }
+            let remaining_budget = scan_budget.saturating_sub(scanned_count);
+            let child_limit = remaining_budget.clamp(1, MAX_SUBDIR_WALK_ENTRIES_PER_DIR);
+            let anchor_child_rel = join_rel_path(&base_rel, &rel_path);
+            match safe_anchor.list_dir_page_bounded(&anchor_child_rel, child_limit) {
+                Ok(child_page) => {
+                    stack.push(SubdirWalkFrame {
+                        sub_rel: rel_path,
+                        depth: child_depth,
+                        pending: VecDeque::from(child_page.entries),
+                        dir_truncated: child_page.truncated,
+                    });
+                }
+                Err(FsSafeError::NotFound { .. } | FsSafeError::NotADirectory { .. }) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+
+    Ok(Some(WalkReport {
+        entries,
+        truncated,
+        limit_reason,
+        problems: Vec::new(),
+        omitted_problems: 0,
+    }))
+}
+
 /// Join two forward-slash relative path segments cleanly without leading or double slashes.
 pub(crate) fn join_rel_path(prefix: &str, leaf: &str) -> String {
     if prefix.is_empty() {
@@ -443,5 +702,125 @@ pub(crate) fn forward_slash_display(path: &Path) -> String {
         raw.replace('\\', "/")
     } else {
         raw.into_owned()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod confined_subdir_tests {
+    use std::os::unix::fs::symlink;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn walk_confined_subdir_blocks_intermediate_and_nested_symlink_swaps() {
+        let workspace = TempDir::new().expect("workspace tempdir");
+        let outside = TempDir::new().expect("outside tempdir");
+        std::fs::write(outside.path().join("escaped.md"), "# escaped").expect("write outside");
+
+        let nested_dir = workspace.path().join("sub").join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("create nested");
+        std::fs::write(nested_dir.join("ok.md"), "# ok").expect("write ok");
+
+        let safe_root = SafeDir::open(workspace.path()).expect("open workspace");
+        let walk_cfg = WalkConfig {
+            max_depth: 4,
+            max_entries: 64,
+            follow_symlinks: false,
+            include_hidden: false,
+            exclude_patterns: Vec::new(),
+            respect_gitignore_names: false,
+        };
+
+        let initial = walk_confined_subdir(&safe_root, "sub", &walk_cfg)
+            .expect("walk real subdir")
+            .expect("subdir exists");
+        assert!(
+            initial
+                .entries
+                .iter()
+                .any(|entry| entry.rel_path == "nested/ok.md"
+                    && entry.file_type == EntryKind::File)
+        );
+
+        // Swap nested directory to a symlink outside workspace: traversal must not descend.
+        std::fs::remove_dir_all(&nested_dir).expect("remove nested");
+        symlink(outside.path(), &nested_dir).expect("symlink nested");
+        let after_nested = walk_confined_subdir(&safe_root, "sub", &walk_cfg)
+            .expect("walk with symlinked leaf")
+            .expect("subdir exists");
+        assert!(
+            after_nested
+                .entries
+                .iter()
+                .any(|entry| entry.rel_path == "nested" && entry.file_type == EntryKind::Symlink)
+        );
+        assert!(
+            !after_nested
+                .entries
+                .iter()
+                .any(|entry| entry.rel_path.contains("escaped.md"))
+        );
+
+        // Swap the intermediate `sub` directory itself to a symlink while holding `safe_root`.
+        let sub_dir = workspace.path().join("sub");
+        std::fs::remove_dir_all(&sub_dir).expect("remove sub");
+        symlink(outside.path(), &sub_dir).expect("symlink sub");
+        let err = walk_confined_subdir(&safe_root, "sub", &walk_cfg)
+            .expect_err("symlinked intermediate subdir must be rejected");
+        assert_ne!(err, "");
+    }
+
+    #[test]
+    fn confined_dir_pinned_handle_blocks_post_validation_intermediate_symlink_swap() {
+        let workspace = TempDir::new().expect("workspace tempdir");
+        let outside = TempDir::new().expect("outside tempdir");
+
+        let real_plugin = workspace.path().join("plugins").join("acme");
+        std::fs::create_dir_all(real_plugin.join("commands")).expect("create real plugin");
+        std::fs::write(real_plugin.join("commands").join("safe.md"), "# safe")
+            .expect("write safe command");
+
+        let evil_plugin = outside.path().join("acme");
+        std::fs::create_dir_all(evil_plugin.join("commands")).expect("create evil plugin");
+        std::fs::write(evil_plugin.join("commands").join("evil.md"), "# evil")
+            .expect("write evil command");
+
+        let safe_root = SafeDir::open(workspace.path()).expect("open workspace");
+        let confined = ConfinedDir::from_anchor_subdir(safe_root, "plugins/acme".to_owned());
+
+        assert!(matches!(
+            confined.as_ref().read_utf8("commands/safe.md", 1024),
+            SafeTextRead::Loaded { .. }
+        ));
+
+        // Simulate a TOCTOU swap of the intermediate `plugins` component after validation.
+        let plugins_dir = workspace.path().join("plugins");
+        std::fs::remove_dir_all(&plugins_dir).expect("remove real plugins dir");
+        symlink(outside.path(), &plugins_dir).expect("symlink plugins to outside");
+
+        // Reopening by pathname via `SafeDir::open` would follow the swapped intermediate symlink,
+        // whereas operations through the pinned `ConfinedDir` fail closed.
+        assert!(matches!(
+            confined.as_ref().read_utf8("commands/evil.md", 1024),
+            SafeTextRead::Blocked { .. }
+        ));
+        assert!(confined.as_ref().list_subdir("commands", 16).is_err());
+        assert!(confined.as_ref().stat_entry("commands").is_err());
+        let walk_cfg = WalkConfig {
+            max_depth: 4,
+            max_entries: 32,
+            follow_symlinks: false,
+            include_hidden: false,
+            exclude_patterns: Vec::new(),
+            respect_gitignore_names: false,
+        };
+        assert!(
+            confined
+                .as_ref()
+                .walk_subdir("commands", &walk_cfg)
+                .is_err()
+        );
     }
 }
